@@ -76,7 +76,7 @@ Copy-Item -LiteralPath $Bench -Destination (Join-Path $GroupDir 'wayfinder-bench
 $Packaged = Join-Path $GroupDir 'wayfinder.exe'
 $reported = (& $Packaged --version) -join ' '
 if ($LASTEXITCODE -ne 0) {
-  die "$Name: the packaged wayfinder.exe exited with code $LASTEXITCODE"
+  die "${Name}: the packaged wayfinder.exe exited with code $LASTEXITCODE"
 }
 $reported = "$reported".Trim()
 if ($reported -ne "wayfinder $Version") {

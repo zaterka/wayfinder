@@ -84,10 +84,10 @@ Either the release does not publish this platform yet, or there is no release:
 
   # Verify the release checksum when one was published beside the asset, exactly
   # as install.sh treats a missing .sha256 as "nothing to verify against".
-  $ChecksumPath = "$ArchivePath.sha256"
+  $ChecksumPath = "${ArchivePath}.sha256"
   $haveChecksum = $true
   try {
-    Invoke-WebRequest -Uri "$Url.sha256" -OutFile $ChecksumPath -UseBasicParsing
+    Invoke-WebRequest -Uri "${Url}.sha256" -OutFile $ChecksumPath -UseBasicParsing
   } catch {
     $haveChecksum = $false
     Remove-Item -LiteralPath $ChecksumPath -Force -ErrorAction SilentlyContinue

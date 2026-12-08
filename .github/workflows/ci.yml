@@ -74,6 +74,29 @@ jobs:
       # compiling the workspace a second time. Tests above stay on the host
       # target.
       - run: cargo build --release --locked --target x86_64-pc-windows-msvc
+      # PowerShell parses a whole script before running any line of it, so one
+      # bad interpolation — `"$Name: …"`, read as a scope-qualified variable —
+      # fails the step after a full build, at a line it never reached. Parsing
+      # both scripts costs a second and turns that into a fast failure that
+      # names the line, which is the only syntax gate available on a host with
+      # no PowerShell.
+      - name: parse-check the PowerShell scripts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $failed = $false
+          foreach ($path in 'scripts/install.ps1', 'scripts/package-windows.ps1') {
+            $tokens = $null
+            $errors = $null
+            $resolved = (Resolve-Path -LiteralPath $path).ProviderPath
+            [void][System.Management.Automation.Language.Parser]::ParseFile($resolved, [ref]$tokens, [ref]$errors)
+            foreach ($parseError in $errors) {
+              Write-Host "::error file=$path,line=$($parseError.Extent.StartLineNumber)::$($parseError.Message)"
+              $failed = $true
+            }
+          }
+          if ($failed) { exit 1 }
+          Write-Host 'both PowerShell scripts parse'
       # The release row's packager, exercised before a tag needs it: require the
       # packaged binary to report the manifest version, then produce the tarball
       # and its checksum. A packaging bug is a red build here instead of a
