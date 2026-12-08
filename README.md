@@ -26,10 +26,10 @@
 
 ![The Wayfinder viewer: a 47-page pool drawn as a knowledge graph, with one page selected](docs/viewer.png)
 
-Agents burn tokens re-deriving the architecture and conventions they already explored. Wayfinder
-fixes that at the source: every finding a session saves becomes a structured Markdown page in
-your repository — fingerprinted against the files it cites, linked into a knowledge graph, and
-served to your agent over MCP.
+Coding agents burn tokens re-deriving the architecture and conventions of a codebase they already
+explored. Wayfinder fixes that at the source: every finding a session saves becomes a structured
+Markdown page in your repository — fingerprinted against the files it cites, linked into a
+knowledge graph, and served to your coding assistant over MCP.
 
 In follow-up sessions across our [agent benchmark](#measured), Wayfinder cut **token usage by 30 %**
 and **wall time by 13 %** compared to an agent with no memory tool — while a naive in-process
@@ -114,7 +114,7 @@ Memory page "rate-limits" cites files that changed. Re-read these before trustin
 
 ## Install
 
-**One binary. No runtime, no daemon, no database.** Prebuilt for macOS 11+ and Linux (`arm64` and `x86_64`).
+**One binary. No runtime, no daemon, no database.** Prebuilt for macOS 11+ and Linux (`arm64` and `x86_64`), and for Windows 11 `x86_64`.
 
 ```bash
 # With uv (recommended) or pip
@@ -125,15 +125,23 @@ pip install wayfinder-memory
 curl -fsSL https://raw.githubusercontent.com/zaterka/wayfinder/main/scripts/install.sh | bash
 ```
 
+Windows 11 `x86_64` is supported, and no path needs administrator rights — nothing writes outside
+the user's profile and the repository. On Windows the standalone installer is PowerShell:
+
+```powershell
+# Verifies SHA-256, installs to %USERPROFILE%\.local\bin, adds it to your user PATH
+irm https://raw.githubusercontent.com/zaterka/wayfinder/main/scripts/install.ps1 | iex
+```
+
 Keep an existing installation current with:
 
 ```bash
 wayfinder --upgrade     # newest release for this platform, checksum verified
 ```
 
-> Building from source (`cargo`), pinning versions, Linux `glibc` requirements, Windows/Alpine
-> support, and troubleshooting are covered in
-> [**Installation & Troubleshooting**](docs/troubleshooting.md).
+> Building from source (`cargo`), pinning versions, Linux `glibc` requirements, Windows specifics
+> (upgrade behavior, administrator rights, SmartScreen), Alpine support, and troubleshooting are
+> covered in [**Installation & Troubleshooting**](docs/troubleshooting.md).
 
 ## Measured
 

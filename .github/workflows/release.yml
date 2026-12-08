@@ -77,6 +77,7 @@ jobs:
     # produces both Mac artefacts (native arm64 plus a cross-compiled x86_64).
     # macOS images queue unpredictably — a job can wait fifteen minutes for a
     # runner that never comes — so the release asks for one, not two.
+    # Windows is x86_64 only: it is the one row whose packaging is not bash.
     needs: verify
     name: build (${{ matrix.group }})
     strategy:
@@ -97,12 +98,21 @@ jobs:
           - os: macos-15
             group: macos
             triples: aarch64-apple-darwin x86_64-apple-darwin
+          # The Windows row builds on the hosted runner, not in a container: the
+          # MSVC toolchain is part of the image. Its packaging lives in
+          # scripts/package-windows.ps1 because the step below is bash, and the
+          # only shell that can run a Windows runner's build natively is not.
+          - os: windows-latest
+            group: windows-x86_64
+            triples: x86_64-pc-windows-msvc
+            container: ''
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
       # Linux builds run in a container with its own toolchain, so the hosted
-      # toolchain and cache are only wired for the native macOS build.
+      # toolchain and cache are only wired for the native macOS and Windows
+      # builds. Windows needs no extra `targets`: its triple is the host's.
       - uses: dtolnay/rust-toolchain@stable
         if: ${{ matrix.container == '' }}
         with:
@@ -113,7 +123,12 @@ jobs:
         with:
           python-version: '3.14'
 
+      # The bash body below needs `file`, `sha256sum` and a POSIX shell: true for
+      # Linux and macOS, and the Windows row packages itself in PowerShell
+      # instead. One step per row, guarded by the group, rather than a second
+      # copy of the logic.
       - name: build every target this runner serves
+        if: ${{ matrix.group != 'windows-x86_64' }}
         run: |
           set -euo pipefail
           version="${GITHUB_REF_NAME#v}"
@@ -178,7 +193,27 @@ jobs:
             fi
           done
 
+      - name: package the Windows artefact
+        if: ${{ matrix.group == 'windows-x86_64' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = $env:GITHUB_REF_NAME.TrimStart('v')
+          # Same shape as the bash step's `for triple in ...` loop, so a second
+          # Windows triple later is a matrix change and nothing here.
+          foreach ($triple in ('${{ matrix.triples }}' -split ' ')) {
+            if ([string]::IsNullOrWhiteSpace($triple)) { continue }
+            ./scripts/package-windows.ps1 -Triple $triple.Trim() -Version $version -Dist dist
+            # A script that dies with `exit 1` lands here; fail the step on it
+            # rather than letting the upload below publish a missing artefact.
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
       - name: wrap each binary in a platform wheel
+        # Runs on every row, Windows included. Pinned to bash rather than left
+        # to the runner default, which is pwsh on a Windows runner and would run
+        # this loop through the wrong interpreter.
+        shell: bash
         run: |
           set -euo pipefail
           python -m pip install --upgrade build
@@ -192,17 +227,25 @@ jobs:
           mkdir -p dist/wheels
           for dir in dist/*/; do
             name="$(basename "$dir")"
-            [ -f "$dir/wayfinder" ] || continue
-            cp "$dir/wayfinder" python/src/wayfinder_cli/bin/wayfinder
+            # The Windows row ships `wayfinder.exe`. Probing only the POSIX name
+            # used to `continue` past that directory without a word, which would
+            # have published a release with no Windows wheel.
+            bin=wayfinder
+            [ -f "$dir/wayfinder" ] || bin=wayfinder.exe
+            [ -f "$dir/$bin" ] || continue
+            cp "$dir/$bin" "python/src/wayfinder_cli/bin/$bin"
             case "$name" in
               macos-arm64)  platform=macosx_11_0_arm64 ;;
               macos-x86_64) platform=macosx_11_0_x86_64 ;;
               linux-x86_64) platform=manylinux_2_28_x86_64 ;;
               linux-arm64)  platform=manylinux_2_28_aarch64 ;;
+              windows-x86_64) platform=win_amd64 ;;
               *) echo "::error::no wheel platform for $name"; exit 1 ;;
             esac
             # The tag is a claim about the binary, so read the binary: a symbol
             # above the baseline fails here instead of at a user's first run.
+            # Linux only — `strings` does not exist on a Windows runner, and
+            # `win_amd64` never matches this case.
             case "$platform" in
               manylinux_2_28_*)
                 highest="$(strings "$dir/wayfinder" | grep -oE 'GLIBC_2\.[0-9]+' | sed 's/GLIBC_2\.//' | sort -n | tail -1 || true)"
@@ -221,7 +264,7 @@ jobs:
           ls -l dist/wheels
           for wheel in dist/wheels/*.whl; do
             case "$(basename "$wheel")" in
-              *-py3-none-macosx_11_0_arm64.whl|*-py3-none-macosx_11_0_x86_64.whl|*-py3-none-manylinux_2_28_*.whl) : ;;
+              *-py3-none-macosx_11_0_arm64.whl|*-py3-none-macosx_11_0_x86_64.whl|*-py3-none-manylinux_2_28_*.whl|*-py3-none-win_amd64.whl) : ;;
               *) echo "::error::unexpected wheel tag: $wheel"; exit 1 ;;
             esac
           done
@@ -285,7 +328,7 @@ jobs:
           pattern: wheel-*
           # Without this every artifact lands in its own subdirectory
           # (wheels/wheel-linux-arm64/…) and the publisher rejects the folder
-          # name as an unknown distribution. Flattened, the four wheels sit
+          # name as an unknown distribution. Flattened, the five wheels sit
           # directly in wheels/, which is what packages-dir expects.
           merge-multiple: true
       - name: assert a flat directory of wheels

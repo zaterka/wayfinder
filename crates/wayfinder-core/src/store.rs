@@ -1,13 +1,18 @@
 //! The pool: markdown files on disk, an atomic writer, and a rebuildable index.
 
-use crate::anchors::anchor_spec;
+use crate::anchors::{anchor_spec, rebase_to_root};
 use crate::error::{Error, Result};
 use crate::index::Index;
-use crate::page::{Anchor, Kind, Page, merge_tags, normalize_subject, slugify};
+use crate::page::{
+    Anchor, Kind, Page, merge_tags, normalize_anchor_path, normalize_subject, slugify,
+    strip_verbatim_prefix,
+};
 use fs2::FileExt;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::Duration;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
@@ -39,7 +44,7 @@ impl StorePaths {
     /// Paths of the pool under one project root.
     /// @param root - the project root
     pub fn under(root: impl Into<PathBuf>) -> Self {
-        let root = root.into();
+        let root = normalize_root(root.into());
         let pool = root.join(POOL_DIR);
         Self {
             memory: pool.join(MEMORY_DIR),
@@ -141,10 +146,11 @@ impl Store {
     /// @param root - project root to initialise
     /// @returns the open store
     pub fn init(root: impl AsRef<Path>) -> Result<Self> {
-        let root = root
-            .as_ref()
-            .canonicalize()
-            .unwrap_or_else(|_| root.as_ref().to_path_buf());
+        let root = normalize_root(
+            root.as_ref()
+                .canonicalize()
+                .unwrap_or_else(|_| root.as_ref().to_path_buf()),
+        );
         let paths = StorePaths::under(root);
         fs::create_dir_all(&paths.memory)
             .map_err(|error| Error::Io(format!("create pool: {error}")))?;
@@ -253,9 +259,13 @@ impl Store {
                 if resolved.sha.is_none() {
                     unresolved_anchors.push(resolved.spec());
                 }
-                // A caller that already named a digest keeps it.
+                // A caller that already named a digest keeps it, rebased the
+                // same way the resolved one was.
                 if anchor.sha.is_some() {
-                    anchor.clone()
+                    let mut kept = anchor.clone();
+                    kept.path =
+                        rebase_to_root(&self.paths.root, &normalize_anchor_path(&anchor.path));
+                    kept
                 } else {
                     resolved
                 }
@@ -380,10 +390,71 @@ impl Store {
             file.sync_all()
                 .map_err(|error| Error::Io(format!("flush page: {error}")))?;
         }
-        fs::rename(&temporary, target).map_err(|error| {
-            let _ = fs::remove_file(&temporary);
-            Error::Io(format!("commit {}: {error}", target.display()))
-        })
+        let mut attempt = 1;
+        loop {
+            match fs::rename(&temporary, target) {
+                Ok(()) => return Ok(()),
+                Err(error) if retryable_rename(&error) && attempt < RENAME_ATTEMPTS => {
+                    attempt += 1;
+                    thread::sleep(Duration::from_millis(50 * attempt as u64));
+                }
+                Err(error) => {
+                    let _ = fs::remove_file(&temporary);
+                    return Err(Error::Io(format!("commit {}: {error}", target.display())));
+                }
+            }
+        }
+    }
+}
+
+/// How many times `write_atomic` tries the rename before it gives up.
+const RENAME_ATTEMPTS: usize = 3;
+
+/// Whether a failed rename deserves another attempt.
+///
+/// This spells out the policy that was already in force, one error kind at a
+/// time, so the Windows-only half is visible instead of folded into a
+/// conjunction: Windows surfaces an open handle without `FILE_SHARE_DELETE` —
+/// Defender, an editor, the indexer — as `PermissionDenied`, `AlreadyExists`,
+/// or the raw sharing errors 5 and 32, and those clear in milliseconds. POSIX
+/// reports `PermissionDenied` for a genuinely unwritable directory, so there
+/// the first failure still returns immediately.
+/// @param error - the rename error to judge
+fn retryable_rename(error: &std::io::Error) -> bool {
+    match error.kind() {
+        // The target appeared under us: another writer's race, worth retrying.
+        std::io::ErrorKind::AlreadyExists => true,
+        // Windows: the handle holding the file may close any moment. POSIX: it
+        // will not, so retrying only delays the error.
+        std::io::ErrorKind::PermissionDenied => cfg!(windows),
+        // Whatever `std` could not map to a kind. On Windows a scanner holding
+        // the file surfaces as raw sharing error 5 or 32; on POSIX those numbers
+        // are ordinary errors with an ordinary meaning.
+        _ if cfg!(windows) && matches!(error.raw_os_error(), Some(5) | Some(32)) => true,
+        _ => false,
+    }
+}
+
+/// Normalize a project root into the shape anchors can resolve against.
+///
+/// `canonicalize` returns a verbatim `\\?\C:\...` path on Windows, and a
+/// verbatim path skips Win32 normalization: the `/` that anchor paths carry
+/// is then not a separator, and every anchor read fails. This strips the
+/// drive-verbatim prefix, maps `\\?\UNC\` back to a plain UNC root, and
+/// leaves everything else — plain drive paths, genuine UNC roots, POSIX
+/// paths — alone. The check is plain string manipulation, so it behaves the
+/// same, and is tested the same, on every platform.
+/// @param path - the root to normalize
+pub fn normalize_root(path: PathBuf) -> PathBuf {
+    let Some(text) = path.as_os_str().to_str() else {
+        // A path this platform cannot read as text is not ours to reshape.
+        return path;
+    };
+    let normalized = strip_verbatim_prefix(text);
+    if normalized == text {
+        path
+    } else {
+        PathBuf::from(normalized)
     }
 }
 
@@ -393,10 +464,10 @@ pub fn resolve_root(start: &Path) -> PathBuf {
     if let Ok(env_root) = std::env::var("WAYFINDER_ROOT") {
         let candidate = PathBuf::from(env_root);
         if !candidate.as_os_str().is_empty() {
-            return candidate;
+            return normalize_root(candidate.canonicalize().unwrap_or(candidate));
         }
     }
-    let absolute = start.canonicalize().unwrap_or_else(|_| start.to_path_buf());
+    let absolute = normalize_root(start.canonicalize().unwrap_or_else(|_| start.to_path_buf()));
     for ancestor in absolute.ancestors() {
         if ancestor.join(POOL_DIR).is_dir() {
             return ancestor.to_path_buf();
@@ -423,4 +494,72 @@ pub fn now_rfc3339() -> String {
         .unwrap_or_else(|_| OffsetDateTime::now_utc())
         .format(&Rfc3339)
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Store, StorePaths, normalize_root};
+    use std::path::PathBuf;
+
+    #[test]
+    fn roots_normalize_to_shapes_anchors_can_resolve() {
+        // The drive-verbatim forms `canonicalize` returns on Windows lose the
+        // prefix; every other shape passes through untouched.
+        assert_eq!(
+            normalize_root(PathBuf::from(r"\\?\C:\proj")),
+            PathBuf::from(r"C:\proj")
+        );
+        assert_eq!(
+            normalize_root(PathBuf::from(r"\\?\UNC\server\share\proj")),
+            PathBuf::from(r"\\server\share\proj")
+        );
+        // A volume GUID or a device path has no drive letter to fall back to,
+        // so its prefix stays and the root keeps naming the same volume.
+        assert_eq!(
+            normalize_root(PathBuf::from(
+                r"\\?\Volume{2c3c1b3a-0000-0000-0000-60a3b7c1d1e0}\proj"
+            )),
+            PathBuf::from(r"\\?\Volume{2c3c1b3a-0000-0000-0000-60a3b7c1d1e0}\proj")
+        );
+        assert_eq!(
+            normalize_root(PathBuf::from(r"\\?\GLOBALROOT\Device\HarddiskVolume3\proj")),
+            PathBuf::from(r"\\?\GLOBALROOT\Device\HarddiskVolume3\proj")
+        );
+        assert_eq!(
+            normalize_root(PathBuf::from(r"\\server\share")),
+            PathBuf::from(r"\\server\share")
+        );
+        assert_eq!(
+            normalize_root(PathBuf::from(r"C:\proj")),
+            PathBuf::from(r"C:\proj")
+        );
+        assert_eq!(
+            normalize_root(PathBuf::from("/home/x/proj")),
+            PathBuf::from("/home/x/proj")
+        );
+    }
+
+    #[test]
+    fn the_pool_paths_carry_the_normalized_root() {
+        let paths = StorePaths::under(PathBuf::from(r"\\?\C:\proj"));
+        assert_eq!(paths.root, PathBuf::from(r"C:\proj"));
+        assert_eq!(paths.pool, PathBuf::from(r"C:\proj").join(".wayfinder"));
+    }
+
+    #[test]
+    fn write_atomic_still_replaces_an_existing_page() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let store = Store::init(directory.path()).expect("init");
+        let target = store.paths().page("rate-limits");
+        store.write_atomic(&target, "first").expect("first write");
+        store.write_atomic(&target, "second").expect("second write");
+        assert_eq!(std::fs::read_to_string(&target).expect("read"), "second");
+        // No temp file survives the rename.
+        let leftovers: Vec<_> = std::fs::read_dir(store.paths().memory.clone())
+            .expect("dir")
+            .filter_map(std::result::Result::ok)
+            .filter(|entry| entry.path().extension() == Some(std::ffi::OsStr::new("tmp")))
+            .collect();
+        assert!(leftovers.is_empty());
+    }
 }

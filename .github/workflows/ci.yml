@@ -45,6 +45,89 @@ jobs:
       - run: cargo test --all --locked
       - run: cargo build --release --locked
 
+  windows:
+    # The same scarce-runner policy as macOS: a Windows runner is the slowest to
+    # boot and is capped per account, so this leg verifies the Windows build on
+    # main only. It is not a duplicate of the Linux leg — it is the only place
+    # the `#[cfg(windows)]` branches in the engine are ever compiled, and the
+    # only place a `.exe` is produced, so it earns its runner.
+    name: windows
+    if: github.event_name == 'push'
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2.9.3
+      - uses: actions/setup-python@v7
+        with:
+          # Only used as a static file server for the installer smoke test below.
+          python-version: '3.14'
+      - run: cargo fmt --all --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test --all --locked
+      # Built for the release triple, not the bare host target, so the
+      # packager below (which passes `--target x86_64-pc-windows-msvc` and
+      # looks in target/<triple>/release) reuses these artefacts instead of
+      # compiling the workspace a second time. Tests above stay on the host
+      # target.
+      - run: cargo build --release --locked --target x86_64-pc-windows-msvc
+      # The release row's packager, exercised before a tag needs it: require the
+      # packaged binary to report the manifest version, then produce the tarball
+      # and its checksum. A packaging bug is a red build here instead of a
+      # missing asset at release time.
+      - name: package the Windows artefact
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"$').Matches[0].Groups[1].Value
+          ./scripts/package-windows.ps1 -Triple x86_64-pc-windows-msvc -Version $version -Dist dist
+          # `exit 1` inside the called script does not abort the caller.
+          if ($LASTEXITCODE -ne 0) { throw "package-windows.ps1 exited with $LASTEXITCODE" }
+      # install.ps1 is the command Windows users are told to run, so prove it
+      # installs and runs a verified binary from a release-shaped URL, without
+      # elevation and without reaching GitHub. The stage tree mirrors what a
+      # release publishes: <base>/latest/download/<asset> and its .sha256.
+      - name: install.ps1 installs and runs the binary
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = Join-Path (Get-Location) '.ci-release/latest/download'
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          # Copied one file at a time, not with a `*` glob: a missing checksum
+          # file must fail here, not let the step pass with checksum
+          # verification silently skipped.
+          $asset = 'dist/wayfinder-windows-x86_64.tar.gz'
+          $checksum = "$asset.sha256"
+          foreach ($file in $asset, $checksum) {
+            if (-not (Test-Path -LiteralPath $file)) { throw "the packager produced no $file" }
+          }
+          Copy-Item -LiteralPath $asset -Destination $stage
+          Copy-Item -LiteralPath $checksum -Destination $stage
+          $server = Start-Process -FilePath 'python' `
+            -ArgumentList '-m', 'http.server', '8731', '--bind', '127.0.0.1', '--directory', '.ci-release' `
+            -PassThru -WindowStyle Hidden
+          try {
+            Start-Sleep -Seconds 3
+            $env:WAYFINDER_BASE_URL = 'http://127.0.0.1:8731'
+            $env:WAYFINDER_INSTALL_DIR = Join-Path $env:RUNNER_TEMP 'wayfinder-bin'
+            ./scripts/install.ps1
+            # `exit 1` inside the called script does not abort the caller; the
+            # failure is only visible as the exit code.
+            if ($LASTEXITCODE -ne 0) { throw "install.ps1 exited with $LASTEXITCODE" }
+            $installed = Join-Path $env:WAYFINDER_INSTALL_DIR 'wayfinder.exe'
+            if (-not (Test-Path -LiteralPath $installed)) { throw "install.ps1 wrote no binary to $installed" }
+            $reported = ((& $installed --version) -join ' ').Trim()
+            if ($LASTEXITCODE -ne 0) { throw "the installed binary exited with $LASTEXITCODE" }
+            if (-not $reported.StartsWith('wayfinder ')) {
+              throw "the installed binary reported '$reported'"
+            }
+          } finally {
+            Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
+          }
+
   msrv:
     # The floor in Cargo.toml is a promise; this job keeps it honest. It reads the
     # version the manifest declares instead of hard-coding a second copy.
@@ -68,14 +151,21 @@ jobs:
 
   wheel:
     # The Python package ships a binary and a thin shim; prove it installs and runs
-    # on the oldest and newest interpreters it claims to support.
-    name: wheel (py${{ matrix.python }})
+    # on the oldest and newest interpreters it claims to support, and once on a
+    # Windows runner, where the shipped file is `wayfinder.exe` and the wheel tag
+    # is `win_amd64`. Only the Linux legs form a version matrix: the Windows leg
+    # exists for the executable, not for the interpreter.
+    name: wheel (${{ matrix.os }}, py${{ matrix.python }})
     strategy:
       fail-fast: false
       matrix:
+        os: [ubuntu-latest]
         python: ['3.11', '3.14']
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
+        include:
+          - os: windows-latest
+            python: '3.14'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -85,6 +175,8 @@ jobs:
           python-version: ${{ matrix.python }}
       - run: cargo build --release --locked -p wayfinder
       - name: build, install and run the wheel
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
         run: |
           cp target/release/wayfinder python/src/wayfinder_cli/bin/wayfinder
           python -m pip install --upgrade build
@@ -93,3 +185,25 @@ jobs:
           ./venv/bin/pip install dist/*.whl
           ./venv/bin/wayfinder --version
           ./venv/bin/wayfinder --help | head -3
+      # The Windows counterpart of the step above. Split rather than templated
+      # because almost every line differs: the runner's default shell is pwsh,
+      # the venv's scripts live in `Scripts\`, and PowerShell does not expand
+      # the `dist/*.whl` glob a native command relies on.
+      - name: build, install and run the wheel (Windows)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Copy-Item target/release/wayfinder.exe python/src/wayfinder_cli/bin/wayfinder.exe -Force
+          python -m pip install --upgrade build
+          python -m build --wheel --outdir dist python
+          $wheel = Get-ChildItem dist -Filter *.whl | Select-Object -First 1
+          if (-not $wheel) { throw 'no wheel was built' }
+          # setup.py derives the tag from sysconfig.get_platform(); on Windows
+          # that is win-amd64, which must reach the wheel as win_amd64.
+          if ($wheel.Name -notmatch 'py3-none-win_amd64\.whl$') {
+            throw "unexpected wheel tag: $($wheel.Name)"
+          }
+          python -m venv venv
+          ./venv/Scripts/python.exe -m pip install $wheel.FullName
+          ./venv/Scripts/wayfinder.exe --version

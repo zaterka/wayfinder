@@ -12,6 +12,10 @@ fn wayfinder(project: &Path, home: &Path, args: &[&str]) -> Output {
         .args(args)
         .current_dir(project)
         .env("HOME", home)
+        // Pin the update-check cache: on Windows the cache prefers LOCALAPPDATA
+        // over home, so without this the tests would write into the runner's
+        // real profile (tests/cli.rs and tests/mcp.rs pin it the same way).
+        .env("WAYFINDER_CACHE_DIR", project.join("update-cache"))
         .output()
         .expect("run wayfinder")
 }
@@ -247,4 +251,44 @@ fn the_generic_harness_gets_commands_not_tools() {
     );
     assert!(!instructions.contains("`memory_search`"), "{instructions}");
     assert!(!project.path().join(".mcp.json").exists());
+}
+
+#[test]
+fn global_install_follows_userprofile_when_home_is_absent() {
+    // Windows sets no HOME; the home chain must fall through to USERPROFILE
+    // instead of resolving to `.` and writing the user config into the current
+    // directory. On macOS/Linux USERPROFILE is simply another variable the same
+    // code reads, so the test holds on every platform. A missing HOME and an
+    // empty HOME are both "no HOME" to the chain, so both are exercised.
+    for empty_home in [false, true] {
+        let project = tempfile::tempdir().expect("project");
+        let profile = tempfile::tempdir().expect("profile");
+        let mut command = Command::new(env!("CARGO_BIN_EXE_wayfinder"));
+        command
+            .args(["install", "claude", "--global"])
+            .current_dir(project.path())
+            .env("USERPROFILE", profile.path())
+            // Keep the update-check cache out of every real home.
+            .env("WAYFINDER_CACHE_DIR", project.path().join("update-cache"));
+        if empty_home {
+            command.env("HOME", "");
+        } else {
+            command.env_remove("HOME");
+        }
+        let output = command.output().expect("run wayfinder");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        // The configuration landed under the profile directory …
+        let config = json_at(&profile.path().join(".claude.json"));
+        assert_eq!(config["mcpServers"]["wayfinder"]["command"], "wayfinder");
+        assert!(profile.path().join(".claude/CLAUDE.md").is_file());
+        // … and nowhere in the directory the command ran in.
+        assert!(!project.path().join(".claude.json").exists());
+        assert!(!project.path().join(".claude").exists());
+        assert!(!project.path().join("CLAUDE.md").exists());
+    }
 }

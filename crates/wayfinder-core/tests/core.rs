@@ -420,6 +420,126 @@ fn concurrent_writers_all_land_and_the_index_keeps_up() {
 }
 
 #[test]
+fn windows_shaped_anchors_normalize_and_still_resolve() {
+    let (_directory, store) = pool();
+    store
+        .save(&SaveRequest {
+            anchors: vec![
+                Anchor::parse(r"src\limiter.rs:42"),
+                Anchor::parse("src//limiter.rs"),
+            ],
+            ..SaveRequest::new("Rate limits", "cited")
+        })
+        .expect("save");
+    let page = store.read("rate-limits").expect("read");
+    assert_eq!(page.front.anchors[0].path, "src/limiter.rs");
+    assert_eq!(page.front.anchors[0].line, Some(42));
+    assert!(page.front.anchors[0].sha.is_some());
+    assert_eq!(page.front.anchors[1].path, "src/limiter.rs");
+    let report = check_page(store.root(), &page).expect("check");
+    assert!(report.all_fresh);
+}
+
+#[test]
+fn an_absolute_anchor_inside_the_root_is_stored_relative() {
+    let (_directory, store) = pool();
+    // The uncanonicalized temp path also exercises the canonicalize fallback
+    // on platforms where the temp directory is behind a symlink.
+    let absolute = _directory.path().join("src/limiter.rs");
+    store
+        .save(&SaveRequest {
+            anchors: vec![Anchor::parse(&absolute.to_string_lossy())],
+            ..SaveRequest::new("Rate limits", "cited")
+        })
+        .expect("save");
+    let page = store.read("rate-limits").expect("read");
+    assert_eq!(page.front.anchors[0].path, "src/limiter.rs");
+    assert!(page.front.anchors[0].sha.is_some());
+}
+
+#[test]
+fn an_absolute_anchor_outside_the_root_is_kept_for_verification_to_report() {
+    let outside = tempfile::tempdir().expect("outside dir");
+    std::fs::write(outside.path().join("elsewhere.rs"), "fn e() {}\n").expect("file");
+    let (_directory, store) = pool();
+    // Not canonicalized: on Windows that would hand back a `\\?\` verbatim
+    // path, and what is under test is the rebasing, not the platform's
+    // spelling. Anchors store `/` separators either way.
+    let absolute = outside.path().join("elsewhere.rs");
+    store
+        .save(&SaveRequest {
+            anchors: vec![Anchor::parse(&absolute.to_string_lossy())],
+            ..SaveRequest::new("Rate limits", "cited")
+        })
+        .expect("save");
+    let page = store.read("rate-limits").expect("read");
+    assert_eq!(
+        page.front.anchors[0].path,
+        absolute.to_string_lossy().replace('\\', "/")
+    );
+    // The real file still digests, so verification can still report it.
+    assert!(page.front.anchors[0].sha.is_some());
+    let report = check_page(store.root(), &page).expect("check");
+    assert!(report.all_fresh);
+}
+
+#[test]
+fn a_crlf_checkout_verifies_against_an_lf_digest() {
+    let (directory, store) = pool();
+    store
+        .save(&SaveRequest {
+            anchors: vec![Anchor::parse("src/limiter.rs")],
+            ..SaveRequest::new("Rate limits", "cited")
+        })
+        .expect("save");
+    // The same file checked out with Windows line endings: fresh, not drift.
+    fs::write(
+        directory.path().join("src/limiter.rs"),
+        b"fn limit() {}\r\n",
+    )
+    .expect("crlf");
+    let page = store.read("rate-limits").expect("read");
+    let report = check_page(store.root(), &page).expect("check");
+    assert_eq!(report.verdicts[0].state.as_str(), "fresh");
+    assert!(report.verdicts[0].detail.is_some());
+    // A real edit is still drift, CRLF or not.
+    fs::write(
+        directory.path().join("src/limiter.rs"),
+        b"fn limit() { /* edited */ }\r\n",
+    )
+    .expect("edit");
+    let report = check_page(store.root(), &page).expect("check");
+    assert_eq!(report.verdicts[0].state.as_str(), "changed");
+}
+
+#[test]
+fn a_title_with_backslashes_round_trips_without_churn() {
+    let (_directory, store) = pool();
+    let title = r"Rate limits: C:\api";
+    let first = store
+        .save(&SaveRequest {
+            id: Some("rate-limits".to_owned()),
+            ..SaveRequest::new(title, "v1")
+        })
+        .expect("save");
+    let page = store.read("rate-limits").expect("read");
+    assert_eq!(page.front.title, title);
+    // Rendering and re-parsing the page's own bytes returns the same title.
+    let reparsed = wayfinder_core::Page::parse("rate-limits", &page.render()).expect("parse");
+    assert_eq!(reparsed.front.title, title);
+    // And a second save keeps the title, not a doubled one.
+    store
+        .save(&SaveRequest {
+            id: Some("rate-limits".to_owned()),
+            expected_rev: Some(first.rev),
+            ..SaveRequest::new(title, "v2")
+        })
+        .expect("save again");
+    let after = store.read("rate-limits").expect("read");
+    assert_eq!(after.front.title, title);
+}
+
+#[test]
 fn two_writers_racing_one_page_leave_one_winner() {
     let (_directory, store) = pool();
     let saved = store

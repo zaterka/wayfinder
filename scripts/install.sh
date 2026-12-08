@@ -27,8 +27,17 @@ asset_name() {
     Linux/aarch64|Linux/arm64) printf 'wayfinder-linux-arm64.tar.gz' ;;
     Darwin/arm64) printf 'wayfinder-macos-arm64.tar.gz' ;;
     Darwin/x86_64) printf 'wayfinder-macos-x86_64.tar.gz' ;;
+    # Git Bash, MSYS2 and Cygwin report an NT kernel name here. They are the
+    # Windows machines this script cannot serve (no release ships a POSIX
+    # Windows binary, and this shell has no way to install one), so point at the
+    # PowerShell installer instead of telling them to build from source.
+    MINGW*_NT-*|MSYS*_NT-*|CYGWIN_NT-*)
+      die "no prebuilt binary for $os/$arch; on Windows use PowerShell, not this shell:
+  Invoke-RestMethod https://raw.githubusercontent.com/$REPO/main/scripts/install.ps1 | Invoke-Expression" ;;
     *) die "no prebuilt binary for $os/$arch; build from source instead:
-  cargo install --git https://github.com/$REPO wayfinder" ;;
+  cargo install --git https://github.com/$REPO wayfinder
+Windows 11 x86_64 is supported through scripts/install.ps1:
+  Invoke-RestMethod https://raw.githubusercontent.com/$REPO/main/scripts/install.ps1 | Invoke-Expression" ;;
   esac
 }
 

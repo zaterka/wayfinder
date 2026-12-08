@@ -39,4 +39,7 @@ include-package-data = true
 where = ["src"]
 
 [tool.setuptools.package-data]
-wayfinder_cli = ["bin/wayfinder"]
+# Both names are listed because each platform's release fills in one of them; a
+# missing file is skipped by setuptools, so a Linux wheel is not polluted with a
+# Windows binary it does not have.
+wayfinder_cli = ["bin/wayfinder", "bin/wayfinder.exe"]

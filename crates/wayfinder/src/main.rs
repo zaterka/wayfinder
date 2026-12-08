@@ -256,6 +256,7 @@ impl From<HarnessArg> for install::Harness {
 
 mod install;
 mod mcp;
+mod paths;
 mod update;
 mod writer;
 
@@ -288,6 +289,12 @@ fn run(cli: Cli) -> Result<ExitCode> {
     };
     // The MCP server owns its stdout and must not open a network call mid-session.
     let serves_protocol = matches!(&command, Command::Mcp { .. });
+    if !serves_protocol {
+        // A `.old` parked by an upgrade that failed between its two renames is
+        // dead weight now; the CLI entry, before dispatch, is the one place
+        // allowed to tidy it. The MCP server path stays untouched.
+        update::cleanup_retired_binary();
+    }
     let outcome = match command {
         Command::Init { seed } => {
             let store = Store::init(&root)?;

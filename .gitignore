@@ -1,6 +1,7 @@
 /target
 .wayfinder/
 PLAN.md
+PLAN-*.md
 benchmark/results/*/worktrees/
 benchmark/results/*/homes/
 benchmark/results/*/run.json
@@ -10,3 +11,9 @@ python/src/wayfinder_cli/bin/*
 python/build/
 python/dist/
 python/*.egg-info/
+# Byte-compiled output from `python -m py_compile`, `python -m build` and any
+# import of the shim. Both forms: the directory catches the normal case, the
+# suffix catches a stray .pyc written outside one.
+__pycache__/
+*.pyc
+python/src/*.egg-info/

@@ -11,7 +11,11 @@ $ cargo clippy --all-targets -- -D warnings
 $ cargo test --all
 ```
 
-CI runs the same three commands on Linux and macOS. A pull request that changes behaviour
+CI runs the same three commands on Linux and macOS, and a Windows leg runs
+`cargo fmt --all --check`, `cargo clippy --all-targets -- -D warnings`, and
+`cargo test --all --locked` on pushes to `main`, mirroring the macOS-on-main policy. The two
+PowerShell scripts (`scripts/install.ps1`, `scripts/package-windows.ps1`) are exercised by the
+CI and release workflows. A pull request that changes behaviour
 should also change or add a test that fails without it — the counter-examples worth pinning
 are in `crates/wayfinder-core/tests/` (page round-trip, revision fence, anchor drift, search
 expansion, concurrent writers, the viewer's escaping and controls).

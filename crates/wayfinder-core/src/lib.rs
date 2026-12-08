@@ -41,7 +41,7 @@ pub use seed::{
     seed_structure, structure_targets, subjects_in_use,
 };
 pub use store::{
-    AnchorInput, SaveRequest, SaveResult, Store, StorePaths, default_root, now_rfc3339,
-    resolve_root,
+    AnchorInput, SaveRequest, SaveResult, Store, StorePaths, default_root, normalize_root,
+    now_rfc3339, resolve_root,
 };
 pub use viewer::render_viewer_html;

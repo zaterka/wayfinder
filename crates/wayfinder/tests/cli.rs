@@ -9,6 +9,10 @@ fn wayfinder(directory: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_wayfinder"))
         .args(args)
         .current_dir(directory)
+        // Pin the update-check cache: on a machine without HOME the fallback
+        // home is the current directory, and the cache would land inside (or
+        // beside) each temp project instead of somewhere disposable.
+        .env("WAYFINDER_CACHE_DIR", directory.join("update-cache"))
         .output()
         .expect("run wayfinder")
 }
@@ -94,6 +98,7 @@ fn saving_from_stdin_reads_the_body() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_wayfinder"))
         .args(["save", "--title", "From stdin", "--body", "-"])
         .current_dir(directory.path())
+        .env("WAYFINDER_CACHE_DIR", directory.path().join("update-cache"))
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .spawn()

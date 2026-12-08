@@ -89,7 +89,7 @@ pub fn install(root: &Path, options: &InstallOptions) -> Result<InstallReport> {
         );
     }
     let mut report = InstallReport::default();
-    let home = home_directory();
+    let home = crate::paths::home_directory();
     let (config_path, instructions_path, json_style) = match options.harness {
         Harness::Claude => (
             scope_path(root, &home, options.global, ".mcp.json", ".claude.json"),
@@ -418,12 +418,4 @@ fn write_text(path: &Path, text: &str) -> Result<()> {
         fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     }
     fs::write(path, text).with_context(|| format!("write {}", path.display()))
-}
-
-/// The user's home directory, or the current directory when it cannot be read.
-fn home_directory() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| PathBuf::from("."))
 }

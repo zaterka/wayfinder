@@ -14,6 +14,9 @@ fn project() -> tempfile::TempDir {
     let init = Command::new(env!("CARGO_BIN_EXE_wayfinder"))
         .args(["init"])
         .current_dir(directory.path())
+        // Pin the update-check cache so a human command (like the init below)
+        // never writes the cache into the real home on a machine without HOME.
+        .env("WAYFINDER_CACHE_DIR", directory.path().join("update-cache"))
         .output()
         .expect("init");
     assert!(
@@ -29,6 +32,9 @@ fn exchange_args(directory: &Path, args: &[&str], requests: &[Value]) -> Vec<Val
     let mut child = Command::new(env!("CARGO_BIN_EXE_wayfinder"))
         .args(args)
         .current_dir(directory)
+        // The MCP server never prints the update notice, but the pin keeps
+        // the suite hermetic on machines without HOME either way.
+        .env("WAYFINDER_CACHE_DIR", directory.join("update-cache"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

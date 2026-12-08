@@ -9,8 +9,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
-/// A gzip tarball holding one `wayfinder` binary.
-fn tarball(payload: &[u8]) -> Vec<u8> {
+/// A gzip tarball holding one binary under the given member name.
+fn tarball_named(payload: &[u8], member: &str) -> Vec<u8> {
     let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(
         Vec::new(),
         flate2::Compression::fast(),
@@ -20,13 +20,18 @@ fn tarball(payload: &[u8]) -> Vec<u8> {
     header.set_mode(0o755);
     header.set_cksum();
     builder
-        .append_data(&mut header, "wayfinder", payload)
+        .append_data(&mut header, member, payload)
         .expect("append");
     builder
         .into_inner()
         .expect("finish")
         .finish()
         .expect("gzip")
+}
+
+/// A gzip tarball holding one `wayfinder` binary.
+fn tarball(payload: &[u8]) -> Vec<u8> {
+    tarball_named(payload, "wayfinder")
 }
 
 /// SHA-256 of some bytes, as the release publishes it.
@@ -125,7 +130,13 @@ fn staging() -> MutexGuard<'static, ()> {
 fn staged_binary(directory: &Path) -> std::path::PathBuf {
     let _staged = staging();
     let source = Path::new(env!("CARGO_BIN_EXE_wayfinder"));
-    let target = directory.join("wayfinder");
+    // Windows refuses to run an executable without its `.exe` suffix, and the
+    // archive it downloads names the member the same way.
+    let target = if cfg!(windows) {
+        directory.join("wayfinder.exe")
+    } else {
+        directory.join("wayfinder")
+    };
     fs::copy(source, &target).expect("stage the binary");
     #[cfg(unix)]
     {
@@ -150,6 +161,10 @@ fn run(command: &mut Command) -> Output {
     })
 }
 
+// The payload below is a `#!/bin/sh` script: it can only run where a shell
+// can, so these two cases are POSIX-only; the Windows variant below asserts
+// the archive member was found and written without executing anything.
+#[cfg(unix)]
 #[test]
 fn an_upgrade_downloads_verifies_and_replaces_the_binary() {
     let payload = b"#!/bin/sh\necho fake-new-wayfinder\n";
@@ -186,6 +201,7 @@ fn an_upgrade_downloads_verifies_and_replaces_the_binary() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn a_checksum_mismatch_leaves_the_binary_untouched() {
     let archive = tarball(b"#!/bin/sh\necho should-not-install\n");
@@ -211,6 +227,125 @@ fn a_checksum_mismatch_leaves_the_binary_untouched() {
             "a refused upgrade must not touch the binary"
         );
     }
+}
+
+/// The Windows archive names its member `wayfinder.exe`, and the fake payload
+/// is not an executable there, so this asserts the member was found and the
+/// bytes were written instead of running them.
+#[cfg(windows)]
+#[test]
+fn the_upgrade_takes_an_exe_named_member_and_replaces_the_binary() {
+    let payload = b"fake windows payload, never executed";
+    let archive = tarball_named(payload, "wayfinder.exe");
+    let (base, server, stop) = serve(
+        archive.clone(),
+        format!("{}  wayfinder-windows-x86_64.tar.gz\n", checksum(&archive)),
+    );
+    let directory = tempfile::tempdir().expect("temp dir");
+    let binary = staged_binary(directory.path());
+
+    let output = run(Command::new(&binary)
+        .arg("--upgrade")
+        .env("WAYFINDER_RELEASE_BASE", format!("{base}/releases"))
+        .env("WAYFINDER_RELEASE_API", format!("{base}/releases/latest"))
+        .env("WAYFINDER_CACHE_DIR", directory.path().join("cache")));
+    stop_server(server, stop);
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stdout.contains("upgraded wayfinder to v9.9.9"),
+        "stdout={stdout} stderr={stderr}"
+    );
+    // The running copy was replaced by the served bytes; the payload is not an
+    // executable here, so the check is on the bytes, not on a run.
+    let after = fs::read(&binary).expect("read replaced binary");
+    assert_eq!(after, payload);
+}
+
+/// A failed replacement must leave a runnable binary. On POSIX the failure is
+/// forced with a read-only directory: staging the new bytes is the first write
+/// `replace_self` makes, so it fails before any rename and the running copy is
+/// untouched. The chmod mechanism is POSIX-only.
+#[cfg(unix)]
+#[test]
+fn a_failed_replacement_leaves_the_original_binary_runnable() {
+    use std::os::unix::fs::PermissionsExt;
+    let archive = tarball(b"payload that never lands");
+    let (base, server, stop) = serve(
+        archive.clone(),
+        format!("{}  wayfinder-linux-x86_64.tar.gz\n", checksum(&archive)),
+    );
+    let directory = tempfile::tempdir().expect("temp dir");
+    let binary = staged_binary(directory.path());
+
+    fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o555))
+        .expect("make read-only");
+    let output = run(Command::new(&binary)
+        .arg("--upgrade")
+        .env("WAYFINDER_RELEASE_BASE", format!("{base}/releases"))
+        .env("WAYFINDER_RELEASE_API", format!("{base}/releases/latest"))
+        .env("WAYFINDER_CACHE_DIR", directory.path().join("cache")));
+    // Restore before the assertions, so a failed check still leaves the
+    // temp directory removable.
+    fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o755))
+        .expect("restore permissions");
+    stop_server(server, stop);
+
+    assert!(
+        !output.status.success(),
+        "the failed upgrade must report an error"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("wayfinder.new"),
+        "the failed staged write must be named: {stderr}"
+    );
+    assert!(binary.is_file(), "the original binary must survive");
+    let version = run(Command::new(&binary).arg("--version"));
+    assert!(
+        version.status.success(),
+        "the original binary must still run"
+    );
+}
+
+/// The Windows counterpart: a `wayfinder.old` that is already a directory
+/// makes the park step fail, and `replace_self` must report the failure and
+/// leave the running copy in place.
+#[cfg(windows)]
+#[test]
+fn a_parked_name_that_is_a_directory_fails_the_upgrade_without_losing_the_binary() {
+    let archive = tarball(b"payload that never lands");
+    let (base, server, stop) = serve(
+        archive.clone(),
+        format!("{}  wayfinder-windows-x86_64.tar.gz\n", checksum(&archive)),
+    );
+    let directory = tempfile::tempdir().expect("temp dir");
+    let binary = staged_binary(directory.path());
+    fs::create_dir(directory.path().join("wayfinder.old")).expect("park a directory in the way");
+
+    let output = run(Command::new(&binary)
+        .arg("--upgrade")
+        .env("WAYFINDER_RELEASE_BASE", format!("{base}/releases"))
+        .env("WAYFINDER_RELEASE_API", format!("{base}/releases/latest"))
+        .env("WAYFINDER_CACHE_DIR", directory.path().join("cache")));
+    stop_server(server, stop);
+
+    assert!(
+        !output.status.success(),
+        "the failed upgrade must report an error"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("retire"),
+        "the failing step must be named: {stderr}"
+    );
+    assert!(binary.is_file(), "the original binary must survive");
+    let version = run(Command::new(&binary).arg("--version"));
+    assert!(
+        version.status.success(),
+        "the original binary must still run"
+    );
 }
 
 #[test]

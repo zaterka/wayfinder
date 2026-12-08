@@ -8,9 +8,11 @@
 //! `--upgrade` downloads the released asset for this platform, verifies the
 //! published checksum, and replaces the running binary.
 
+use crate::paths;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::ffi::OsString;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -74,6 +76,9 @@ pub fn asset_name(os: &str, arch: &str) -> Option<String> {
         ("linux", "aarch64") => "linux-arm64",
         ("macos", "aarch64") => "macos-arm64",
         ("macos", "x86_64") => "macos-x86_64",
+        // Windows ships x86_64 only for now; aarch64 stays refused until the
+        // release matrix carries a Snapdragon row.
+        ("windows", "x86_64") => "windows-x86_64",
         _ => return None,
     };
     Some(format!("wayfinder-{platform}.tar.gz"))
@@ -95,16 +100,30 @@ pub struct Cache {
 
 /// Where the check result lives.
 pub fn cache_path() -> PathBuf {
-    if let Some(dir) = std::env::var_os("WAYFINDER_CACHE_DIR") {
+    cache_path_from(|name| std::env::var_os(name))
+}
+
+/// The same precedence over an injected environment reader.
+///
+/// First wins: `WAYFINDER_CACHE_DIR` (what every upgrade test pins), then
+/// `XDG_CACHE_HOME`, then the platform's per-app cache location, then the
+/// home fallback.
+/// @param env - reads one variable name
+fn cache_path_from(env: impl Fn(&str) -> Option<OsString>) -> PathBuf {
+    if let Some(dir) = env("WAYFINDER_CACHE_DIR") {
         return PathBuf::from(dir).join("update.json");
     }
-    if let Some(dir) = std::env::var_os("XDG_CACHE_HOME") {
+    if let Some(dir) = env("XDG_CACHE_HOME") {
         return PathBuf::from(dir).join("wayfinder/update.json");
     }
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    home.join(".cache/wayfinder/update.json")
+    // XDG_CACHE_HOME is a POSIX convention Windows never sets; the platform
+    // equivalent for per-app caches is LOCALAPPDATA. Compile-gated so a
+    // POSIX build never even consults the variable.
+    #[cfg(windows)]
+    if let Some(dir) = env("LOCALAPPDATA") {
+        return PathBuf::from(dir).join("wayfinder/update.json");
+    }
+    paths::home_directory_from(env).join(".cache/wayfinder/update.json")
 }
 
 /// Current time in unix seconds.
@@ -319,8 +338,18 @@ fn digest(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// Pull the `wayfinder` binary out of the release tarball.
+/// Pull the wayfinder binary out of the release tarball.
+///
+/// The Windows archive names its member `wayfinder.exe`, POSIX archives name
+/// it `wayfinder`. Each platform prefers its own member and accepts the other
+/// as a fallback, so one scan serves both layouts; within a name, the first
+/// match wins.
 fn extract_binary(tarball: &[u8]) -> Result<Vec<u8>> {
+    #[cfg(windows)]
+    let (native, other) = ("wayfinder.exe", "wayfinder");
+    #[cfg(not(windows))]
+    let (native, other) = ("wayfinder", "wayfinder.exe");
+    let mut fallback: Option<Vec<u8>> = None;
     let decoder = flate2::read::GzDecoder::new(tarball);
     let mut archive = tar::Archive::new(decoder);
     let entries = archive
@@ -337,21 +366,63 @@ fn extract_binary(tarball: &[u8]) -> Result<Vec<u8>> {
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or_default();
-        if name != "wayfinder" {
+        let is_native = name == native;
+        let is_fallback = !is_native && name == other;
+        if !is_native && !is_fallback {
             continue;
         }
         let mut bytes = Vec::new();
         entry
             .read_to_end(&mut bytes)
             .map_err(|error| anyhow::anyhow!("the binary cannot be read: {error}"))?;
-        return Ok(bytes);
+        if is_native {
+            return Ok(bytes);
+        }
+        if fallback.is_none() {
+            fallback = Some(bytes);
+        }
     }
-    bail!("the release archive holds no wayfinder binary")
+    fallback.ok_or_else(|| anyhow::anyhow!("the release archive holds no wayfinder binary"))
+}
+
+/// How many times a rename may fail before the upgrade gives up. Windows
+/// sharing violations from an antivirus or an indexer clear in milliseconds;
+/// this is the ceiling on waiting for them.
+#[cfg(windows)]
+const RENAME_ATTEMPTS: usize = 5;
+/// Pause between rename attempts.
+#[cfg(windows)]
+const RENAME_DELAY: Duration = Duration::from_millis(150);
+
+/// Rename, retrying briefly where a transient handle can cause a sharing
+/// violation: on Windows a defender scan or an indexer can hold a handle that
+/// makes the first rename fail. POSIX rename never fails that way, so the
+/// retry is Windows-only and POSIX keeps a bare `fs::rename`.
+/// @param from - source path
+/// @param to - destination path
+#[cfg(windows)]
+fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut attempts = 0;
+    loop {
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                attempts += 1;
+                if attempts >= RENAME_ATTEMPTS {
+                    return Err(error);
+                }
+                std::thread::sleep(RENAME_DELAY);
+            }
+        }
+    }
 }
 
 /// Replace the running executable with new bytes.
 fn replace_self(binary: &[u8]) -> Result<()> {
     let current = std::env::current_exe().context("cannot locate the running binary")?;
+    // `with_extension("new")` on `wayfinder.exe` yields `wayfinder.new`: the
+    // extension is replaced, not appended. That is intentional — the staged
+    // name must not look like the executable a shell resolves.
     let staged = current.with_extension("new");
     fs::write(&staged, binary).with_context(|| format!("write {}", staged.display()))?;
     #[cfg(unix)]
@@ -361,16 +432,67 @@ fn replace_self(binary: &[u8]) -> Result<()> {
             .with_context(|| format!("make {} executable", staged.display()))?;
         fs::rename(&staged, &current).with_context(|| format!("replace {}", current.display()))?;
     }
-    #[cfg(not(unix))]
-    {
-        // Windows cannot replace a running image: park it and let the new one
-        // take the name.
-        let retired = current.with_extension("old");
-        let _ = fs::remove_file(&retired);
-        fs::rename(&current, &retired).with_context(|| format!("retire {}", current.display()))?;
-        fs::rename(&staged, &current).with_context(|| format!("replace {}", current.display()))?;
+    #[cfg(windows)]
+    replace_self_windows(&current, &staged, rename_with_retry)?;
+    Ok(())
+}
+
+/// The Windows replacement ordering, with the rename injected.
+///
+/// Windows cannot replace a running image, so the new binary is staged first,
+/// the old one parked as `.old`, and the staged one moved into place. The
+/// order matters: parking before staging would leave the user without
+/// `wayfinder.exe` the moment the final rename failed. The rename is a
+/// parameter so the unit tests can force each failure on any platform; the
+/// real call site passes [`rename_with_retry`].
+/// @param current - path of the running binary
+/// @param staged - path the new bytes were written to
+/// @param rename - the rename operation to perform
+#[cfg_attr(not(windows), allow(dead_code))]
+fn replace_self_windows(
+    current: &Path,
+    staged: &Path,
+    rename: impl Fn(&Path, &Path) -> std::io::Result<()>,
+) -> Result<()> {
+    let retired = current.with_extension("old");
+    let _ = fs::remove_file(&retired);
+    rename(current, &retired).with_context(|| format!("retire {}", current.display()))?;
+    if let Err(error) = rename(staged, current) {
+        // The name is free again: put the parked binary back so a failed
+        // upgrade does not cost the user their install, and say which of
+        // the two ended up where.
+        match rename(&retired, current) {
+            Ok(()) => bail!(
+                "could not replace {}: {error}; the previous binary was restored to {}",
+                current.display(),
+                current.display()
+            ),
+            Err(restore_error) => bail!(
+                "could not replace {}: {error}; the previous binary is parked at {} (putting it back failed: {restore_error})",
+                current.display(),
+                retired.display()
+            ),
+        }
     }
     Ok(())
+}
+
+/// Remove the files a previous upgrade left behind.
+///
+/// `replace_self` stages the new image as `.new` and parks the old one as
+/// `.old`; only a successful upgrade consumes them, so an upgrade that died
+/// after writing the staged copy, or one that failed between the two renames,
+/// leaves debris. The CLI calls this once, before command dispatch. Both
+/// removals are best-effort — a file that cannot be removed is not worth
+/// failing a command over, and a stale staged copy is never useful because the
+/// next upgrade writes it again from a freshly downloaded archive. The MCP
+/// server deliberately does not: it must not open disk or network work
+/// mid-session (see the `serves_protocol` note in main.rs).
+pub fn cleanup_retired_binary() {
+    if let Ok(current) = std::env::current_exe() {
+        let _ = fs::remove_file(current.with_extension("old"));
+        let _ = fs::remove_file(current.with_extension("new"));
+    }
 }
 
 #[cfg(test)]
@@ -429,7 +551,118 @@ mod tests {
             asset_name("linux", "aarch64").as_deref(),
             Some("wayfinder-linux-arm64.tar.gz")
         );
-        assert_eq!(asset_name("windows", "x86_64"), None);
+        assert_eq!(
+            asset_name("windows", "x86_64").as_deref(),
+            Some("wayfinder-windows-x86_64.tar.gz")
+        );
+        // No Windows arm64 build ships yet; the pair must stay refused.
+        assert_eq!(asset_name("windows", "aarch64"), None);
+    }
+
+    /// A reader over a fixed map, standing in for the process environment.
+    fn env_with(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<OsString> {
+        let map: std::collections::HashMap<&str, OsString> = pairs
+            .iter()
+            .map(|(name, value)| (*name, OsString::from(*value)))
+            .collect();
+        move |name| map.get(name).cloned()
+    }
+
+    #[test]
+    fn the_cache_path_keeps_its_precedence() {
+        // The first tier is what every upgrade test pins; it must keep winning.
+        assert_eq!(
+            cache_path_from(env_with(&[
+                ("WAYFINDER_CACHE_DIR", "/cache"),
+                ("XDG_CACHE_HOME", "/xdg"),
+                ("HOME", "/home"),
+            ])),
+            PathBuf::from("/cache/update.json")
+        );
+        assert_eq!(
+            cache_path_from(env_with(&[("XDG_CACHE_HOME", "/xdg"), ("HOME", "/home")])),
+            PathBuf::from("/xdg/wayfinder/update.json")
+        );
+        assert_eq!(
+            cache_path_from(env_with(&[("HOME", "/home")])),
+            PathBuf::from("/home/.cache/wayfinder/update.json")
+        );
+        // With nothing set, the cache lands beside where the command runs
+        // (the leading `./` is what the old home fallback produced too).
+        assert_eq!(
+            cache_path_from(env_with(&[])),
+            PathBuf::from("./.cache/wayfinder/update.json")
+        );
+        #[cfg(windows)]
+        {
+            // LOCALAPPDATA sits between XDG_CACHE_HOME and the home fallback.
+            assert_eq!(
+                cache_path_from(env_with(&[
+                    ("LOCALAPPDATA", r"C:\Users\dev\AppData\Local"),
+                    ("HOME", "/home"),
+                ])),
+                PathBuf::from(r"C:\Users\dev\AppData\Local\wayfinder/update.json")
+            );
+            assert_eq!(
+                cache_path_from(env_with(&[
+                    ("LOCALAPPDATA", r"C:\Users\dev\AppData\Local"),
+                    ("XDG_CACHE_HOME", "/xdg"),
+                ])),
+                PathBuf::from("/xdg/wayfinder/update.json")
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            // A POSIX build must not consult the Windows-only variable at all.
+            assert_eq!(
+                cache_path_from(env_with(&[
+                    ("LOCALAPPDATA", r"C:\appdata"),
+                    ("HOME", "/home")
+                ])),
+                PathBuf::from("/home/.cache/wayfinder/update.json")
+            );
+        }
+    }
+
+    /// A gzip tarball with the given members, for scan tests.
+    fn archive_with(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(
+            Vec::new(),
+            flate2::Compression::fast(),
+        ));
+        for (name, payload) in entries {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(payload.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, *name, *payload)
+                .expect("append");
+        }
+        builder
+            .into_inner()
+            .expect("finish")
+            .finish()
+            .expect("gzip")
+    }
+
+    #[test]
+    fn the_archive_scan_takes_the_native_member_and_falls_back() {
+        #[cfg(windows)]
+        let (native, other) = ("wayfinder.exe", "wayfinder");
+        #[cfg(not(windows))]
+        let (native, other) = ("wayfinder", "wayfinder.exe");
+        // The native member wins even when the archive also holds the other,
+        // regardless of the order they appear in.
+        let both = archive_with(&[(other, b"other"), (native, b"native")]);
+        assert_eq!(extract_binary(&both).expect("found"), b"native");
+        // A lone foreign member is still accepted, so one scan serves both
+        // release layouts.
+        let lone = archive_with(&[(other, b"fallback")]);
+        assert_eq!(extract_binary(&lone).expect("fallback"), b"fallback");
+        // An archive with neither is refused.
+        let none = archive_with(&[("unrelated", b"x")]);
+        assert!(extract_binary(&none).is_err());
     }
 
     #[test]
@@ -471,6 +704,97 @@ mod tests {
         assert_eq!(
             digest(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    /// The three paths the Windows replacement ordering touches, pre-populated
+    /// so the closures below move real files and the assertions read the disk
+    /// the way a user would. Runs on any platform: the ordering logic is
+    /// Windows-only, but its failure branches are testable everywhere.
+    fn replacement_fixture() -> (
+        tempfile::TempDir,
+        std::path::PathBuf,
+        std::path::PathBuf,
+        std::path::PathBuf,
+    ) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let current = dir.path().join("wayfinder.exe");
+        let staged = dir.path().join("wayfinder.new");
+        let retired = dir.path().join("wayfinder.old");
+        fs::write(&current, b"old bytes").expect("write current");
+        fs::write(&staged, b"new bytes").expect("write staged");
+        (dir, current, staged, retired)
+    }
+
+    fn locked() -> std::io::Error {
+        std::io::Error::new(std::io::ErrorKind::PermissionDenied, "locked")
+    }
+
+    #[test]
+    fn a_failed_staged_rename_restores_the_previous_binary() {
+        let (_dir, current, staged, retired) = replacement_fixture();
+        let error = replace_self_windows(&current, &staged, |from, to| {
+            if from == staged.as_path() {
+                // The injected failure: the staged rename never happens.
+                return Err(locked());
+            }
+            fs::rename(from, to)
+        })
+        .expect_err("the staged rename must fail the upgrade");
+        let text = format!("{error:#}");
+        assert!(text.contains("restored"), "{text}");
+        assert!(current.is_file(), "the original path must exist again");
+        assert_eq!(fs::read(&current).expect("read current"), b"old bytes");
+        assert!(
+            !retired.exists(),
+            "the parked copy is consumed by the restore"
+        );
+    }
+
+    #[test]
+    fn a_failed_park_leaves_the_current_binary_untouched() {
+        let (_dir, current, staged, retired) = replacement_fixture();
+        let error = replace_self_windows(&current, &staged, |_from, _to| Err(locked()))
+            .expect_err("the park must fail");
+        let text = format!("{error:#}");
+        assert!(text.contains("retire"), "{text}");
+        assert_eq!(
+            fs::read(&current).expect("read current"),
+            b"old bytes",
+            "the running binary must be untouched"
+        );
+        assert!(
+            staged.is_file(),
+            "the staged copy stays for a later attempt"
+        );
+        assert!(!retired.exists());
+    }
+
+    #[test]
+    fn a_failed_restore_names_the_parked_path() {
+        let (_dir, current, staged, retired) = replacement_fixture();
+        let error = replace_self_windows(&current, &staged, |from, to| {
+            if from == staged.as_path() || from == retired.as_path() {
+                // The staged rename and the restore both fail; only the park
+                // (current → retired) succeeds.
+                return Err(locked());
+            }
+            fs::rename(from, to)
+        })
+        .expect_err("the upgrade must give up");
+        let text = format!("{error:#}");
+        assert!(text.contains("parked"), "{text}");
+        assert!(
+            text.contains(&retired.display().to_string()),
+            "the error must name the parked path: {text}"
+        );
+        assert!(
+            retired.is_file(),
+            "the parked copy must survive for the user to recover"
+        );
+        assert!(
+            !current.exists(),
+            "the running binary was renamed aside and never restored"
         );
     }
 }

@@ -8,7 +8,19 @@ import os
 import sys
 from pathlib import Path
 
-BINARY_NAME = "wayfinder"
+# Windows executables carry their extension, and `os.execv` needs the real file
+# name: without `.exe` the lookup fails on a wheel that does ship the binary.
+IS_WINDOWS = sys.platform == "win32"
+BINARY_NAME = "wayfinder.exe" if IS_WINDOWS else "wayfinder"
+
+# The fallback install command has to match the platform the user is on, or the
+# error message sends a Windows shell to a bash script.
+INSTALL_SCRIPTS = "https://raw.githubusercontent.com/zaterka/wayfinder/main/scripts"
+INSTALL_HINT = (
+    f'  powershell -c "Invoke-RestMethod {INSTALL_SCRIPTS}/install.ps1 | Invoke-Expression"'
+    if IS_WINDOWS
+    else f"  curl -fsSL {INSTALL_SCRIPTS}/install.sh | bash"
+)
 
 
 def binary_path() -> Path:
@@ -23,7 +35,7 @@ def main() -> None:
         raise SystemExit(
             f"wayfinder: the binary is missing from this installation ({binary}).\n"
             "Reinstall the package, or install the released binary directly:\n"
-            "  curl -fsSL https://raw.githubusercontent.com/zaterka/wayfinder/main/scripts/install.sh | bash"
+            f"{INSTALL_HINT}"
         )
     try:
         os.execv(str(binary), [str(binary), *sys.argv[1:]])
