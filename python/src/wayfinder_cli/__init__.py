@@ -5,4 +5,4 @@ This package ships no Python SDK. It exists so a Python toolchain can put the
 `pip install wayfinder-memory`, and it hands every argument to the release binary.
 """
 
-__version__ = "0.1.7"
+__version__ = "0.2.0"
