@@ -192,4 +192,55 @@ pass `--root` or set `WAYFINDER_ROOT`.
 - Instruction blocks in `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `.cursor/rules/wayfinder.mdc`, or
   `.github/copilot-instructions.md` sit between markers so re-running `wayfinder install` updates
   the block in place without touching your own instructions.
+- The MCP entry records the absolute path of the binary that ran the install — for a `uv`/`pip`
+  install that is the `wayfinder` found on `PATH`, not the copy inside the tool's venv.
+  `--command <PATH>` overrides what is recorded, and changing an entry that is already there needs
+  `--force`.
+
+### The harness cannot find or start the MCP server
+
+A session without wayfinder tools is rarely a broken pool. Start with what is not a fault: there is
+no daemon. The MCP server is a stdio child of the harness: the harness starts it when a session
+begins and stops it when the session ends, so an empty process list in a new terminal is expected.
+Four failures do happen:
+
+The first cause is an entry that names a bare binary, which reports
+`ENOENT: Executable not found in $PATH: "wayfinder"`. A harness resolves the entry's `command`
+against its own process environment, not your interactive shell's, so an entry naming a bare
+`wayfinder` works from a terminal and fails when the harness was launched from a GUI — the VS Code
+extension host, the Dock, Spotlight — because `~/.local/bin` is added by a shell profile the
+harness never reads. Compare the two:
+
+```bash
+claude mcp list
+# wayfinder: wayfinder mcp - Connected
+
+env -i HOME=$HOME PATH=/usr/bin:/bin:/usr/sbin:/sbin claude mcp list
+# wayfinder: wayfinder mcp - Failed to connect
+#   ENOENT: Executable not found in $PATH: "wayfinder"
+```
+
+`wayfinder install <harness>` now records the absolute path of the binary that ran it, so the entry
+resolves in any launch context. An entry written by an older version is left alone and reported with
+a note until you re-run the install with `--force`. `--command wayfinder` opts back into `PATH`
+lookup.
+
+A second cause is a committed `.mcp.json`: the absolute path is specific to one machine. For a
+shared project config, either record `--command wayfinder` or install user-level with `--global`.
+`--global` only moves the configuration where the harness has a user-level one (`claude`,
+`cursor`, `gemini`); Copilot always writes the project's `.vscode/mcp.json` and Codex always
+writes `~/.codex/config.toml`. The recorded command is executed directly by the harness, with no
+shell expansion.
+
+The third cause is approval. A `.mcp.json` server is approved per project: Claude Code keeps the
+approval in `.claude/settings.local.json` under `enabledMcpjsonServers`, and that file is often
+gitignored, so a fresh clone or a new worktree asks again even when the entry and the binary are
+both fine.
+
+The fourth cause is `no wayfinder pool here (…)`: the session started in a directory with no
+`.wayfinder/` ancestor holding a pool. Run `wayfinder init` from that directory, or start the
+session inside the repository, or set `WAYFINDER_ROOT`. The server now starts anyway and reports the
+reason on every tool call instead of exiting, so the harness shows a readable cause rather than a
+generic connection failure. A fresh clone or worktree needs `.wayfinder/` too — `.mcp.json` and
+`CLAUDE.md` alone are not enough, and `.wayfinder/memory/` is the part to commit.
 

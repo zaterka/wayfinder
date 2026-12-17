@@ -240,7 +240,9 @@ swarm fill it in.
 `install` merges instead of replacing: an existing `.mcp.json` keeps its other servers, an
 existing `CLAUDE.md` keeps its prose, and the wayfinder block sits between markers so a second
 install updates it in place. Nothing listens on a port — the MCP server is a stdio child
-process the harness starts and stops.
+process the harness starts and stops. The MCP entry records the absolute path of the binary that
+ran the install, so a harness launched from a GUI can start it; `--command wayfinder` opts back
+into `PATH` lookup.
 
 ## Commands
 
@@ -254,7 +256,7 @@ process the harness starts and stops.
 | `wayfinder digest` | The block a harness injects so a session knows the pool exists. |
 | `wayfinder graph --format …` | `html` (interactive), `svg`, `json`, `dot`, `mermaid`; `--watch`, `--open`. |
 | `wayfinder seed --structure` · `--pages` | Free pages from files — per package and per code directory · model-written pages, plan first. |
-| `wayfinder install <harness>` · `mcp` | Wire a harness · serve the pool over MCP. |
+| `wayfinder install <harness>` · `mcp` | Wire a harness (`--command <PATH>` overrides the recorded binary) · serve the pool over MCP. |
 | `wayfinder status` · `reindex` | What the pool holds · rebuild the derived index. |
 
 ## Documentation

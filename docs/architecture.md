@@ -117,5 +117,8 @@ operations over `stdio`:
   and `memory_graph`.
 - `wayfinder install <harness>` wires the MCP server entry and injects a marker-delimited
   instruction block into the harness's configuration (`claude`, `codex`, `copilot`, `cursor`,
-  `gemini`, or `agents`), merging cleanly with existing settings.
+  `gemini`, or `agents`), merging cleanly with existing settings. The recorded command is the
+  absolute path of the installing binary unless `--command <PATH>` overrides it.
+- `wayfinder mcp` serves the protocol even when no pool resolves, answering each tool call with the
+  reason instead of exiting.
 

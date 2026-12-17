@@ -5,6 +5,10 @@
 //! its other servers, and an existing instruction file keeps its other prose.
 //! The snippet lives between two markers, so a second install updates it in
 //! place rather than appending a copy.
+//!
+//! The MCP entry records an absolute path by default ([`default_command`]): a
+//! harness spawns `command` in its own environment, so a bare name resolves
+//! only when a shell put it on `PATH`.
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
@@ -15,7 +19,7 @@ use std::path::{Path, PathBuf};
 const BEGIN: &str = "<!-- wayfinder:begin -->";
 /// Marker that closes it.
 const END: &str = "<!-- wayfinder:end -->";
-/// Name the MCP entry registers under.
+/// Name the MCP entry registers under, and the binary's own file name.
 const SERVER: &str = "wayfinder";
 
 /// A harness wayfinder can install into.
@@ -63,8 +67,110 @@ pub struct InstallOptions {
     pub global: bool,
     /// Replace an entry or snippet that differs.
     pub force: bool,
-    /// Command the MCP entry runs; `wayfinder` when it is on `PATH`.
+    /// Command the MCP entry runs; the absolute path of the installing binary
+    /// unless overridden.
     pub binary: String,
+}
+
+/// The command an MCP entry records when the caller named none.
+///
+/// A harness spawns `command` in **its own** environment, not the shell's:
+/// `~/.local/bin` is added by a profile, so a harness launched from a GUI app
+/// cannot resolve a bare name that lives there. The installing binary's own
+/// absolute path always resolves, which is why it is the default.
+pub fn default_command() -> String {
+    let exe = std::env::current_exe().ok();
+    // A renamed binary is not ours to advertise; fall through to `PATH`.
+    if exe.as_deref().is_some_and(is_installable_binary) {
+        return path_text(exe.expect("checked above"));
+    }
+    // `uv tool install` and `pip install` install a console script that execs a
+    // binary inside a version-specific venv, which moves on the next upgrade.
+    // The entry point the user runs is the stable answer.
+    if let Some(on_path) = on_path() {
+        return path_text(on_path);
+    }
+    if let Some(exe) = exe {
+        return path_text(exe);
+    }
+    SERVER.to_owned()
+}
+
+/// Whether this path is a wayfinder binary an entry may record as it stands.
+/// @param exe - the path `current_exe` reported
+fn is_installable_binary(exe: &Path) -> bool {
+    let named = exe
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(is_bare_command);
+    named
+        && !exe.components().any(|component| {
+            // Case-insensitive: Windows and macOS filesystems can report either
+            // casing, and a venv must be excluded whatever the spelling.
+            component.as_os_str().to_str().is_some_and(|text| {
+                text.eq_ignore_ascii_case("site-packages")
+                    || text.eq_ignore_ascii_case("wayfinder_cli")
+            })
+        })
+}
+
+/// The first `wayfinder` executable on `PATH`, made absolute.
+fn on_path() -> Option<PathBuf> {
+    let entries = std::env::var_os("PATH")?;
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    for directory in std::env::split_paths(&entries) {
+        // A relative entry (`.` in a shell, or a test harness) resolves against
+        // the directory the install ran in.
+        let directory = if directory.is_absolute() {
+            directory
+        } else {
+            cwd.join(directory)
+        };
+        // Only the platform's own name: a Unix `wayfinder.exe` or a Windows
+        // extensionless `wayfinder` must never shadow the real binary.
+        let candidate = directory.join(binary_name());
+        if is_runnable(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// The binary's own file name on this platform: `.exe` on Windows only.
+fn binary_name() -> &'static str {
+    if cfg!(windows) {
+        "wayfinder.exe"
+    } else {
+        "wayfinder"
+    }
+}
+
+/// Whether `path` is a file a harness could actually run. On unix a stray data
+/// file named `wayfinder` on `PATH` must lose to a real binary further along.
+#[cfg(unix)]
+fn is_runnable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(path)
+        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+}
+
+/// Whether `path` is a file a harness could actually run; on Windows the
+/// extension and ACLs decide, so a plain file check is all there is.
+#[cfg(not(unix))]
+fn is_runnable(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(std::fs::Metadata::is_file)
+}
+
+/// A path as the text an MCP entry holds.
+fn path_text(path: PathBuf) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+/// Whether a command is the binary's bare name, with no directory at all.
+/// @param command - the `command` value of an entry, or a file name
+fn is_bare_command(command: &str) -> bool {
+    let lowered = command.to_ascii_lowercase();
+    lowered == SERVER || lowered == format!("{SERVER}.exe")
 }
 
 /// What one install did.
@@ -153,12 +259,24 @@ pub fn install(root: &Path, options: &InstallOptions) -> Result<InstallReport> {
         ),
     };
 
+    // The commit warning only makes sense where the configuration is the
+    // project's own: a home config is never committed, and Codex always writes
+    // `~/.codex/config.toml` and Copilot always writes the project's
+    // `.vscode/mcp.json` whatever the scope flag says.
+    let project_scoped = match options.harness {
+        Harness::Codex => false,
+        Harness::Copilot => true,
+        _ => !options.global,
+    };
+
     if json_style != JsonStyle::None {
         write_config(
             &config_path,
             json_style,
+            options.harness,
             &options.binary,
             options.force,
+            project_scoped,
             &mut report,
         )?;
     }
@@ -210,15 +328,18 @@ fn scope_path(
 }
 
 /// Merge the MCP entry into a configuration file, creating it when absent.
+/// @param harness - whose configuration this is, for the notes below
 fn write_config(
     path: &Path,
     style: JsonStyle,
+    harness: Harness,
     binary: &str,
     force: bool,
+    project_scoped: bool,
     report: &mut InstallReport,
 ) -> Result<()> {
     if style == JsonStyle::Toml {
-        return write_toml_config(path, binary, force, report);
+        return write_toml_config(path, harness, binary, force, project_scoped, report);
     }
     let existing = read_json(path)?;
     let mut document = existing.clone().unwrap_or_else(|| json!({}));
@@ -251,6 +372,17 @@ fn write_config(
                 path.to_path_buf(),
                 format!("an entry already exists ({current}); pass --force to replace it"),
             ));
+            // Rewriting it would drop keys this writer does not know about
+            // (`env`, `enabled`, a timeout), so the entry stays and the note
+            // says what it costs to keep it.
+            if is_bare_command(
+                current
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+            ) {
+                report.notes.push(bare_name_note(path, harness, binary));
+            }
             return Ok(());
         }
         _ => {}
@@ -261,14 +393,53 @@ fn write_config(
         &format!("{}\n", serde_json::to_string_pretty(&document)?),
     )?;
     report.written.push(path.to_path_buf());
+    note_recorded_path(path, harness, binary, project_scoped, report);
     Ok(())
 }
 
+/// The note for an entry that still runs the bare name.
+/// @param path - the configuration file that holds it
+fn bare_name_note(path: &Path, harness: Harness, binary: &str) -> String {
+    format!(
+        "{} still runs the bare name `{SERVER}`, which a harness launched from a \
+GUI (VS Code extension, Dock) cannot resolve — re-run `wayfinder install {} \
+--force` to record `{binary}`, or keep it with `--command {SERVER}` if this file is \
+shared.",
+        path.display(),
+        harness.as_str()
+    )
+}
+
+/// The note for an entry that now names one machine's path.
+/// @param path - the configuration file that holds it
+/// @param project_scoped - whether the file belongs to the project and may be committed
+fn note_recorded_path(
+    path: &Path,
+    harness: Harness,
+    binary: &str,
+    project_scoped: bool,
+    report: &mut InstallReport,
+) {
+    // A home config is never committed, so the warning would be noise.
+    if !project_scoped || !Path::new(binary).is_absolute() {
+        return;
+    }
+    report.notes.push(format!(
+        "The entry in {} records this machine's path to wayfinder ({binary}); if you commit \
+it, teammates need `wayfinder install {} --force` (or `--command {SERVER}`).",
+        path.display(),
+        harness.as_str()
+    ));
+}
+
 /// Merge the MCP entry into a TOML configuration (Codex).
+/// @param harness - whose configuration this is, for the notes below
 fn write_toml_config(
     path: &Path,
+    harness: Harness,
     binary: &str,
     force: bool,
+    project_scoped: bool,
     report: &mut InstallReport,
 ) -> Result<()> {
     let existing = match fs::read_to_string(path) {
@@ -287,6 +458,13 @@ fn write_toml_config(
                 "an [mcp_servers.wayfinder] table already exists; pass --force to replace it"
                     .to_owned(),
             ));
+            // Same reason as the JSON path: the rewrite below drops every key
+            // between the two headers, so an unknown entry is left in place.
+            if let Some(command) = toml_command(&existing, &header)
+                && is_bare_command(command)
+            {
+                report.notes.push(bare_name_note(path, harness, binary));
+            }
             return Ok(());
         }
         // Replace from the table header to the next table header.
@@ -310,12 +488,40 @@ fn write_toml_config(
         };
         write_text(path, &format!("{out}{separator}{block}"))?;
         report.written.push(path.to_path_buf());
+        note_recorded_path(path, harness, binary, project_scoped, report);
         return Ok(());
     }
     let separator = if existing.trim().is_empty() { "" } else { "\n" };
     write_text(path, &format!("{existing}{separator}{block}"))?;
     report.written.push(path.to_path_buf());
+    note_recorded_path(path, harness, binary, project_scoped, report);
     Ok(())
+}
+
+/// The `command` one TOML table sets, read line by line.
+///
+/// There is no TOML parser in the tree, and this only feeds a diagnostic, so a
+/// scan between the table's header and the next one is enough.
+/// @param existing - the whole file
+/// @param header - the table header to look under
+fn toml_command<'a>(existing: &'a str, header: &str) -> Option<&'a str> {
+    let mut inside = false;
+    for line in existing.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            inside = trimmed == header;
+            continue;
+        }
+        if !inside {
+            continue;
+        }
+        if let Some((key, value)) = trimmed.split_once('=')
+            && key.trim() == "command"
+        {
+            return Some(value.trim().trim_matches('"'));
+        }
+    }
+    None
 }
 
 /// Read one JSON file, tolerating absence.

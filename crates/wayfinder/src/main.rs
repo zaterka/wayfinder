@@ -132,6 +132,9 @@ enum Command {
         /// Overwrite an existing entry.
         #[arg(long)]
         force: bool,
+        /// Command the MCP entry runs; defaults to this binary's own path.
+        #[arg(long, value_name = "PATH")]
+        command: Option<String>,
     },
     /// Serve the pool over MCP on stdin/stdout.
     Mcp {
@@ -350,20 +353,32 @@ fn run(cli: Cli) -> Result<ExitCode> {
             harness,
             global,
             force,
+            command,
         } => install(
             &root,
             install::InstallOptions {
                 harness: harness.into(),
                 global,
                 force,
-                binary: "wayfinder".to_owned(),
+                // Written verbatim: the harness executes it directly, with no
+                // shell to expand or quote it.
+                binary: command.unwrap_or_else(install::default_command),
             },
         ),
         Command::Mcp { prefix } => {
             let prefix = mcp::Prefix::parse(&prefix).ok_or_else(|| {
                 anyhow::anyhow!("unknown prefix {prefix:?}; use memory or wayfinder")
             })?;
-            mcp::serve(open(&root)?, prefix)?;
+            // A missing pool is a reason to explain, not a reason to exit: a
+            // client that gets a dead process shows a generic connection
+            // failure, one that gets an answer can show the reason.
+            let store = Store::open(&root);
+            if let Err(error) = &store {
+                eprintln!(
+                    "wayfinder: {error}; serving over MCP anyway so the harness can show the reason"
+                );
+            }
+            mcp::serve(store, prefix)?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Seed {

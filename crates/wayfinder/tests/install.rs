@@ -40,6 +40,36 @@ fn json_at(path: &Path) -> Value {
     serde_json::from_str(&text).expect("valid json")
 }
 
+/// The binary under test, as an absolute path.
+fn recorded_command() -> &'static str {
+    env!("CARGO_BIN_EXE_wayfinder")
+}
+
+/// One path with its symlinks resolved.
+///
+/// `current_exe()` reports the path with parent directories canonicalized, so a
+/// raw string compare against the compiler's copy is only accidentally true
+/// (`/var` is a symlink to `/private/var` on macOS).
+fn canonical(path: &str) -> String {
+    fs::canonicalize(path)
+        .unwrap_or_else(|error| panic!("canonicalize {path}: {error}"))
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Assert one entry records a command a harness can resolve: the installing
+/// binary's own absolute path.
+fn assert_command_is(entry: &Value, expected: &str) {
+    let written = entry["command"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no command in {entry}"));
+    assert_eq!(
+        canonical(written),
+        canonical(expected),
+        "recorded {written:?}"
+    );
+}
+
 #[test]
 fn claude_gets_an_mcp_entry_and_an_instruction_block() {
     let (project, home) = project();
@@ -51,7 +81,7 @@ fn claude_gets_an_mcp_entry_and_an_instruction_block() {
     );
 
     let config = json_at(&project.path().join(".mcp.json"));
-    assert_eq!(config["mcpServers"]["wayfinder"]["command"], "wayfinder");
+    assert_command_is(&config["mcpServers"]["wayfinder"], recorded_command());
     assert_eq!(config["mcpServers"]["wayfinder"]["args"][0], "mcp");
 
     let instructions = fs::read_to_string(project.path().join("CLAUDE.md")).expect("CLAUDE.md");
@@ -119,7 +149,7 @@ fn an_existing_entry_is_left_alone_until_force() {
     );
     assert!(forced.status.success());
     let config = json_at(&project.path().join(".mcp.json"));
-    assert_eq!(config["mcpServers"]["wayfinder"]["command"], "wayfinder");
+    assert_command_is(&config["mcpServers"]["wayfinder"], recorded_command());
     // The forced install keeps the harness's other servers.
     assert_eq!(config["mcpServers"]["keep"]["command"], "keep");
 }
@@ -168,6 +198,7 @@ fn copilot_cursor_and_gemini_get_their_own_shapes() {
     let vscode = json_at(&project.path().join(".vscode/mcp.json"));
     assert_eq!(vscode["servers"]["wayfinder"]["type"], "stdio");
     assert_eq!(vscode["servers"]["wayfinder"]["args"][0], "mcp");
+    assert_command_is(&vscode["servers"]["wayfinder"], recorded_command());
     assert!(
         project
             .path()
@@ -181,7 +212,7 @@ fn copilot_cursor_and_gemini_get_their_own_shapes() {
             .success()
     );
     let cursor = json_at(&project.path().join(".cursor/mcp.json"));
-    assert_eq!(cursor["mcpServers"]["wayfinder"]["command"], "wayfinder");
+    assert_command_is(&cursor["mcpServers"]["wayfinder"], recorded_command());
     assert!(project.path().join(".cursor/rules/wayfinder.mdc").is_file());
 
     assert!(
@@ -190,7 +221,7 @@ fn copilot_cursor_and_gemini_get_their_own_shapes() {
             .success()
     );
     let gemini = json_at(&project.path().join(".gemini/settings.json"));
-    assert_eq!(gemini["mcpServers"]["wayfinder"]["command"], "wayfinder");
+    assert_command_is(&gemini["mcpServers"]["wayfinder"], recorded_command());
     assert!(project.path().join("GEMINI.md").is_file());
 }
 
@@ -204,7 +235,15 @@ fn codex_gets_a_toml_table_in_the_home_configuration() {
     );
     let config = fs::read_to_string(home.path().join(".codex/config.toml")).expect("config");
     assert!(config.contains("[mcp_servers.wayfinder]"), "{config}");
-    assert!(config.contains("command = \"wayfinder\""), "{config}");
+    // The writer debug-quotes the command, which is the escaping a Windows
+    // path with backslashes needs. `current_exe` may canonicalize the path
+    // (a symlinked checkout), so either spelling counts.
+    let recorded = recorded_command();
+    assert!(
+        config.contains(&format!("command = {recorded:?}"))
+            || config.contains(&format!("command = {:?}", canonical(recorded))),
+        "{config}"
+    );
     assert!(config.contains("args = [\"mcp\"]"), "{config}");
     assert!(project.path().join("AGENTS.md").is_file());
 
@@ -239,10 +278,11 @@ fn codex_gets_a_toml_table_in_the_home_configuration() {
 #[test]
 fn the_generic_harness_gets_commands_not_tools() {
     let (project, home) = project();
+    let output = wayfinder(project.path(), home.path(), &["install", "agents"]);
     assert!(
-        wayfinder(project.path(), home.path(), &["install", "agents"])
-            .status
-            .success()
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
     );
     let instructions = fs::read_to_string(project.path().join("AGENTS.md")).expect("AGENTS.md");
     assert!(
@@ -251,6 +291,209 @@ fn the_generic_harness_gets_commands_not_tools() {
     );
     assert!(!instructions.contains("`memory_search`"), "{instructions}");
     assert!(!project.path().join(".mcp.json").exists());
+    // No MCP entry is written, so the commit warning has nothing to warn about.
+    let report = String::from_utf8_lossy(&output.stdout);
+    assert!(!report.contains("records this machine's path"), "{report}");
+}
+
+/// This platform's binary file name: `.exe` on Windows only.
+fn binary_name() -> &'static str {
+    if cfg!(windows) {
+        "wayfinder.exe"
+    } else {
+        "wayfinder"
+    }
+}
+
+/// Copy the test binary to `destination`, making the copy runnable.
+fn copy_binary(destination: &Path) {
+    if let Some(parent) = destination.parent() {
+        fs::create_dir_all(parent).expect("copy destination dir");
+    }
+    fs::copy(env!("CARGO_BIN_EXE_wayfinder"), destination).expect("copy binary");
+    // A `PATH` lookup only accepts a file with an execute bit, and the copy
+    // keeps the source's mode only where the platform carries one.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = fs::metadata(destination).expect("metadata").permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(destination, permissions).expect("chmod");
+    }
+}
+
+/// Run one copy of the binary in a project directory with a private home, a
+/// pinned cache, no `WAYFINDER_ROOT`, and `PATH` set to exactly one directory.
+fn run_copy(exe: &Path, project: &Path, home: &Path, path: &Path, args: &[&str]) -> Output {
+    Command::new(exe)
+        .args(args)
+        .current_dir(project)
+        .env("HOME", home)
+        .env("WAYFINDER_CACHE_DIR", project.join("update-cache"))
+        .env("PATH", path)
+        .env_remove("WAYFINDER_ROOT")
+        .output()
+        .expect("run wayfinder")
+}
+
+#[test]
+fn a_wheel_installed_binary_records_the_path_entry_point() {
+    // The `uv`/`pip` layout: the running binary sits inside a version-specific
+    // venv that moves on the next upgrade, so the entry must name the stable
+    // entry point on `PATH` instead.
+    let base = tempfile::tempdir().expect("base");
+    let project = tempfile::tempdir().expect("project");
+    let home = tempfile::tempdir().expect("home");
+
+    let venv_copy = base
+        .path()
+        .join("venv/lib/python3.13/site-packages/wayfinder_cli/bin")
+        .join(binary_name());
+    copy_binary(&venv_copy);
+    let entry_point = base.path().join("bin").join(binary_name());
+    copy_binary(&entry_point);
+
+    let output = run_copy(
+        &venv_copy,
+        project.path(),
+        home.path(),
+        &base.path().join("bin"),
+        &["install", "claude"],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let config = json_at(&project.path().join(".mcp.json"));
+    assert_command_is(
+        &config["mcpServers"]["wayfinder"],
+        &entry_point.to_string_lossy(),
+    );
+}
+
+#[test]
+fn a_renamed_binary_falls_back_to_the_path_entry_point_and_then_to_itself() {
+    // A renamed binary is not ours to advertise, so the entry falls back to the
+    // name on `PATH`, and to the renamed copy itself when nothing is.
+    let base = tempfile::tempdir().expect("base");
+    let project = tempfile::tempdir().expect("project");
+    let home = tempfile::tempdir().expect("home");
+
+    let renamed = base.path().join(if cfg!(windows) {
+        "renamed_wayfinder.exe"
+    } else {
+        "renamed_wayfinder"
+    });
+    copy_binary(&renamed);
+    let entry_point = base.path().join("bin").join(binary_name());
+    copy_binary(&entry_point);
+
+    // With the real name on `PATH`, the entry names it.
+    let output = run_copy(
+        &renamed,
+        project.path(),
+        home.path(),
+        &base.path().join("bin"),
+        &["install", "claude"],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let config = json_at(&project.path().join(".mcp.json"));
+    assert_command_is(
+        &config["mcpServers"]["wayfinder"],
+        &entry_point.to_string_lossy(),
+    );
+
+    // With nothing on `PATH`, the renamed copy's own path is the best answer
+    // left, and the entry records it.
+    let output = run_copy(
+        &renamed,
+        project.path(),
+        home.path(),
+        Path::new(""),
+        &["install", "claude", "--force"],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let config = json_at(&project.path().join(".mcp.json"));
+    assert_command_is(
+        &config["mcpServers"]["wayfinder"],
+        &renamed.to_string_lossy(),
+    );
+}
+
+#[test]
+fn install_command_override_writes_the_requested_command() {
+    let (project, home) = project();
+    let installed = wayfinder(
+        project.path(),
+        home.path(),
+        &["install", "claude", "--command", "wayfinder"],
+    );
+    assert!(
+        installed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&installed.stderr)
+    );
+    // The override is written verbatim, so a shell-resolved name survives for a
+    // project whose configuration is shared.
+    let config = json_at(&project.path().join(".mcp.json"));
+    assert_eq!(config["mcpServers"]["wayfinder"]["command"], "wayfinder");
+
+    let again = wayfinder(
+        project.path(),
+        home.path(),
+        &["install", "claude", "--command", "wayfinder"],
+    );
+    assert!(again.status.success());
+    let report = String::from_utf8_lossy(&again.stdout);
+    assert!(report.contains("already installed"), "{report}");
+}
+
+#[test]
+fn a_bare_name_entry_is_kept_and_explained() {
+    let (project, home) = project();
+    fs::write(
+        project.path().join(".mcp.json"),
+        r#"{"mcpServers":{"wayfinder":{"command":"wayfinder","args":["mcp"]},"keep":{"command":"keep"}}}"#,
+    )
+    .expect("pre-existing config");
+
+    // An entry written before this change keeps working, and the report says
+    // what it costs: a GUI-launched harness cannot resolve the bare name.
+    let kept = wayfinder(project.path(), home.path(), &["install", "claude"]);
+    assert!(
+        kept.status.success(),
+        "{}",
+        String::from_utf8_lossy(&kept.stderr)
+    );
+    let report = String::from_utf8_lossy(&kept.stdout);
+    assert!(report.contains("cannot resolve"), "{report}");
+    assert!(
+        report.contains(recorded_command()) || report.contains(&canonical(recorded_command())),
+        "{report}"
+    );
+    let config = json_at(&project.path().join(".mcp.json"));
+    assert_eq!(config["mcpServers"]["wayfinder"]["command"], "wayfinder");
+    assert_eq!(config["mcpServers"]["keep"]["command"], "keep");
+
+    // `--force` is the caller's decision, and then the entry is rewritten.
+    let forced = wayfinder(
+        project.path(),
+        home.path(),
+        &["install", "claude", "--force"],
+    );
+    assert!(forced.status.success());
+    let config = json_at(&project.path().join(".mcp.json"));
+    assert_command_is(&config["mcpServers"]["wayfinder"], recorded_command());
+    assert_eq!(config["mcpServers"]["keep"]["command"], "keep");
 }
 
 #[test]
@@ -284,7 +527,7 @@ fn global_install_follows_userprofile_when_home_is_absent() {
 
         // The configuration landed under the profile directory …
         let config = json_at(&profile.path().join(".claude.json"));
-        assert_eq!(config["mcpServers"]["wayfinder"]["command"], "wayfinder");
+        assert_command_is(&config["mcpServers"]["wayfinder"], recorded_command());
         assert!(profile.path().join(".claude/CLAUDE.md").is_file());
         // … and nowhere in the directory the command ran in.
         assert!(!project.path().join(".claude.json").exists());

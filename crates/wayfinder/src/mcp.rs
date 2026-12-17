@@ -3,6 +3,10 @@
 //! Messages are newline-delimited JSON-RPC 2.0, one object per line, which is
 //! what MCP says on a stdio transport. Every tool answers with text content; a
 //! failing tool answers with `isError: true` and the reason, never a crash.
+//!
+//! The server stays up when no pool resolves: a client whose server exits shows
+//! a generic connection failure, while one that gets an answer can show the
+//! reason every tool gives.
 
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -53,9 +57,9 @@ impl Prefix {
 }
 
 /// Serve the pool on stdin/stdout until the client closes the pipe.
-/// @param store - the pool this server answers about
+/// @param store - the pool this server answers about, or the reason there is none
 /// @param prefix - tool-name root the harness expects
-pub fn serve(store: Store, prefix: Prefix) -> Result<()> {
+pub fn serve(store: wayfinder_core::Result<Store>, prefix: Prefix) -> Result<()> {
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
     for line in stdin.lock().lines() {
@@ -85,10 +89,14 @@ pub fn serve(store: Store, prefix: Prefix) -> Result<()> {
 }
 
 /// Answer one JSON-RPC request. A notification (no `id`) produces no response.
-/// @param store - the pool this server answers about
+/// @param store - the pool this server answers about, or the reason there is none
 /// @param prefix - tool-name root
 /// @param request - one parsed message
-pub fn handle(store: &Store, prefix: Prefix, request: &Value) -> Option<Value> {
+pub fn handle(
+    store: &wayfinder_core::Result<Store>,
+    prefix: Prefix,
+    request: &Value,
+) -> Option<Value> {
     let id = request.get("id").cloned()?;
     let method = request
         .get("method")
@@ -105,7 +113,7 @@ pub fn handle(store: &Store, prefix: Prefix, request: &Value) -> Option<Value> {
                 "protocolVersion": requested,
                 "capabilities": { "tools": { "listChanged": false } },
                 "serverInfo": { "name": "wayfinder", "version": env!("CARGO_PKG_VERSION") },
-                "instructions": instructions(prefix),
+                "instructions": instructions(prefix, missing_pool(store)),
             }))
         }
         "ping" => Ok(json!({})),
@@ -132,17 +140,33 @@ pub fn handle(store: &Store, prefix: Prefix, request: &Value) -> Option<Value> {
     })
 }
 
+/// The reason no pool resolved, in the wording `wayfinder` itself prints.
+/// @param store - the pool, or the error that says there is none
+fn missing_pool(store: &wayfinder_core::Result<Store>) -> Option<String> {
+    store.as_ref().err().map(ToString::to_string)
+}
+
 /// Text a harness may paste into its system prompt once, returned from
 /// `initialize` so a client that shows it needs no extra wiring.
-fn instructions(prefix: Prefix) -> String {
-    format!(
+/// @param reason - why there is no pool, when there is none
+fn instructions(prefix: Prefix, reason: Option<String>) -> String {
+    let text = format!(
         "Wayfinder keeps this workspace's memory. Before re-deriving how something works, call \
 `{search}`; when you learn a durable fact, call `{save}` with the files it rests on; call \
 `{check}` before trusting a page whose cited files may have moved.",
         search = prefix.tool("search"),
         save = prefix.tool("save"),
         check = prefix.tool("check"),
-    )
+    );
+    match reason {
+        // A model that never calls a tool still learns the fix here: the fix is
+        // named before the reason, which carries the directory.
+        Some(reason) => format!(
+            "{text} No wayfinder pool was found here; run `wayfinder init` in the project \
+directory before using these tools. {reason}"
+        ),
+        None => text,
+    }
 }
 
 /// The tool catalog, with the JSON Schema each call validates against.
@@ -238,7 +262,10 @@ fn tool_list(prefix: Prefix) -> Vec<Value> {
 
 /// Answer `prompts/get`: a client that surfaces prompts can paste the digest into
 /// the conversation without the model spending a tool call.
-fn prompt(store: &Store, params: &Value) -> std::result::Result<Value, (i64, String)> {
+fn prompt(
+    store: &wayfinder_core::Result<Store>,
+    params: &Value,
+) -> std::result::Result<Value, (i64, String)> {
     let name = params
         .get("name")
         .and_then(Value::as_str)
@@ -246,6 +273,9 @@ fn prompt(store: &Store, params: &Value) -> std::result::Result<Value, (i64, Str
     if name != "workspace-memory" {
         return Err((-32602, format!("unknown prompt {name:?}")));
     }
+    // The name is the caller's to get right; the missing pool is not, so it is
+    // reported as the failure the digest would have hit anyway.
+    let store = store.as_ref().map_err(internal_reason)?;
     let text = digest(store, DigestOptions::default()).map_err(internal)?;
     let text = if text.is_empty() {
         "This workspace's memory pool is empty; nothing has been saved yet.".to_owned()
@@ -260,7 +290,7 @@ fn prompt(store: &Store, params: &Value) -> std::result::Result<Value, (i64, Str
 
 /// Dispatch one `tools/call`.
 fn call_tool(
-    store: &Store,
+    store: &wayfinder_core::Result<Store>,
     prefix: Prefix,
     params: &Value,
 ) -> std::result::Result<Value, (i64, String)> {
@@ -273,27 +303,42 @@ fn call_tool(
         .cloned()
         .unwrap_or_else(|| json!({}));
     let root = format!("{}_", prefix.root());
+    // Validation comes first, with or without a pool: a name this prefix does
+    // not own is a protocol error, and the client fixes its own call.
     let operation = name
         .strip_prefix(&root)
         .ok_or((-32602, format!("unknown tool {name:?}")))?;
-    let outcome = match operation {
-        "search" => tool_search(store, &arguments),
-        "read" => tool_read(store, &arguments),
-        "save" => tool_save(store, &arguments),
-        "list" => tool_list_pages(store, &arguments),
-        "check" => tool_check(store, &arguments),
-        "digest" => tool_digest(store, &arguments),
-        "graph" => tool_graph(store, &arguments),
-        other => Err((32602, format!("unknown tool {other:?}"))),
+    // The name decides the function before the pool is touched, so an unknown
+    // name answers the same way with or without one, and no `expect` is needed.
+    let tool: fn(&Store, &Value) -> ToolResult = match operation {
+        "search" => tool_search,
+        "read" => tool_read,
+        "save" => tool_save,
+        "list" => tool_list_pages,
+        "check" => tool_check,
+        "digest" => tool_digest,
+        "graph" => tool_graph,
+        other => return Ok(answer(Err((32602, format!("unknown tool {other:?}"))))),
     };
-    Ok(match outcome {
+    // Every tool answers with the reason, so the model sees what to do instead
+    // of an opaque failure and the harness stays connected.
+    let store = match store {
+        Ok(store) => store,
+        Err(error) => return Ok(answer(Err(internal_reason(error)))),
+    };
+    Ok(answer(tool(store, &arguments)))
+}
+
+/// One tool answer, either text or the code and message of a failure.
+fn answer(outcome: ToolResult) -> Value {
+    match outcome {
         Ok(text) => json!({ "content": [{ "type": "text", "text": text }], "isError": false }),
         Err((code, message)) => json!({
             "content": [{ "type": "text", "text": message }],
             "isError": true,
             "_meta": { "code": code },
         }),
-    })
+    }
 }
 
 /// One string argument.
@@ -569,6 +614,11 @@ fn tool_graph(store: &Store, arguments: &Value) -> ToolResult {
 
 /// Wrap a store error as an internal tool failure.
 fn internal(error: wayfinder_core::Error) -> (i64, String) {
+    internal_reason(&error)
+}
+
+/// Wrap an already-borrowed store error the same way `internal` does.
+fn internal_reason(error: &wayfinder_core::Error) -> (i64, String) {
     (32603, error.to_string())
 }
 

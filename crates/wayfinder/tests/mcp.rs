@@ -35,6 +35,9 @@ fn exchange_args(directory: &Path, args: &[&str], requests: &[Value]) -> Vec<Val
         // The MCP server never prints the update notice, but the pin keeps
         // the suite hermetic on machines without HOME either way.
         .env("WAYFINDER_CACHE_DIR", directory.join("update-cache"))
+        // A pool-less directory is only pool-less when nothing points the root
+        // somewhere else.
+        .env_remove("WAYFINDER_ROOT")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -329,4 +332,84 @@ fn a_client_can_pull_the_digest_as_a_prompt() {
     assert!(filled.contains("Rate limits"), "{filled}");
     // An unknown prompt is an invalid-parameter error, not a prompt.
     assert_eq!(answers[4]["error"]["code"], -32602);
+}
+
+#[test]
+fn a_pool_less_directory_still_serves_the_protocol() {
+    // No `.wayfinder/`, no `.git/` and no `WAYFINDER_ROOT`: root resolution
+    // lands on this directory and finds no pool. A server that exited here
+    // would leave the harness with a generic "failed to connect".
+    let directory = tempfile::tempdir().expect("temp dir");
+    let root = fs::canonicalize(directory.path())
+        .expect("canonical dir")
+        .to_string_lossy()
+        .into_owned();
+    let answers = exchange(
+        directory.path(),
+        &[
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "test", "version": "0" } },
+            }),
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
+            call(3, "memory_search", json!({ "query": "anything" })),
+            call(4, "memory_nonsense", json!({})),
+            call(5, "nonsense", json!({})),
+            json!({ "jsonrpc": "2.0", "id": 6, "method": "prompts/get", "params": { "name": "workspace-memory" } }),
+            json!({ "jsonrpc": "2.0", "id": 7, "method": "prompts/get", "params": { "name": "nope" } }),
+        ],
+    );
+    assert_eq!(answers.len(), 7, "{answers:#?}");
+
+    // The server introduces itself the same way, and says why the tools cannot
+    // work yet — naming the directory the pool is missing from.
+    let result = &answers[0]["result"];
+    assert_eq!(result["serverInfo"]["name"], "wayfinder");
+    let instructions = result["instructions"].as_str().expect("instructions");
+    // The fix is named in the instructions themselves, so a model that never
+    // calls a tool still learns what to run.
+    assert!(
+        instructions.contains("run `wayfinder init` in the project directory"),
+        "{instructions}"
+    );
+    assert!(instructions.contains(&root), "{instructions}");
+
+    // The catalog is unchanged, so a harness shows the tools and the model
+    // gets the reason on the call instead of a missing entry.
+    let names: Vec<&str> = answers[1]["result"]["tools"]
+        .as_array()
+        .expect("tools")
+        .iter()
+        .map(|tool| tool["name"].as_str().expect("name"))
+        .collect();
+    for expected in [
+        "memory_search",
+        "memory_read",
+        "memory_save",
+        "memory_list",
+        "memory_check",
+        "memory_digest",
+        "memory_graph",
+    ] {
+        assert!(names.contains(&expected), "missing {expected}: {names:?}");
+    }
+
+    let searched = &answers[2]["result"];
+    assert_eq!(searched["isError"], true);
+    assert_eq!(searched["_meta"]["code"], 32603);
+    assert!(tool_text(&answers[2]).contains("no wayfinder pool here"));
+
+    // Name validation still comes first: a name this prefix does not own is the
+    // caller's mistake whether or not a pool exists.
+    assert_eq!(answers[3]["result"]["isError"], true);
+    assert_eq!(answers[3]["result"]["_meta"]["code"], 32602);
+    assert_eq!(answers[4]["error"]["code"], -32602);
+
+    // A prompt is a digest, and the digest has no pool to draw on.
+    assert_eq!(answers[5]["error"]["code"], 32603);
+    let message = answers[5]["error"]["message"].as_str().expect("message");
+    assert!(message.contains("no wayfinder pool here"), "{message}");
+    assert_eq!(answers[6]["error"]["code"], -32602);
 }
