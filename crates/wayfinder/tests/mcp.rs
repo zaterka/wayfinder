@@ -334,16 +334,38 @@ fn a_client_can_pull_the_digest_as_a_prompt() {
     assert_eq!(answers[4]["error"]["code"], -32602);
 }
 
+/// One directory as the server spells it in a message.
+///
+/// `resolve_root` canonicalizes and then drops the Windows verbatim prefix, so
+/// the plain `canonicalize` spelling a test computes differs there by `\\?\`.
+/// @param path - directory to canonicalize
+fn server_spelling(path: &Path) -> String {
+    let text = fs::canonicalize(path)
+        .expect("canonical dir")
+        .to_string_lossy()
+        .into_owned();
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        if let Some(share) = rest.strip_prefix("UNC\\").filter(|share| !share.is_empty()) {
+            return format!(r"\\{share}");
+        }
+        let mut chars = rest.chars();
+        if matches!(
+            (chars.next(), chars.next(), chars.next()),
+            (Some(letter), Some(':'), Some('\\' | '/')) if letter.is_ascii_alphabetic()
+        ) {
+            return rest.to_owned();
+        }
+    }
+    text
+}
+
 #[test]
 fn a_pool_less_directory_still_serves_the_protocol() {
     // No `.wayfinder/`, no `.git/` and no `WAYFINDER_ROOT`: root resolution
     // lands on this directory and finds no pool. A server that exited here
     // would leave the harness with a generic "failed to connect".
     let directory = tempfile::tempdir().expect("temp dir");
-    let root = fs::canonicalize(directory.path())
-        .expect("canonical dir")
-        .to_string_lossy()
-        .into_owned();
+    let root = server_spelling(directory.path());
     let answers = exchange(
         directory.path(),
         &[

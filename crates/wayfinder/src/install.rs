@@ -156,9 +156,13 @@ fn is_runnable(path: &Path) -> bool {
 
 /// Whether `path` is a file a harness could actually run; on Windows the
 /// extension and ACLs decide, so a plain file check is all there is.
+///
+/// The closure is not decoration: `Result::is_ok_and` hands its predicate a
+/// `Metadata` by value while `Metadata::is_file` takes `&self`, so passing the
+/// method as a function pointer does not type-check on this platform.
 #[cfg(not(unix))]
 fn is_runnable(path: &Path) -> bool {
-    fs::metadata(path).is_ok_and(std::fs::Metadata::is_file)
+    fs::metadata(path).is_ok_and(|metadata| metadata.is_file())
 }
 
 /// A path as the text an MCP entry holds.
